@@ -1,0 +1,5 @@
+/target/
+deepseek-v41-ascend/target/
+.DS_Store
+*.log
+*.pid
