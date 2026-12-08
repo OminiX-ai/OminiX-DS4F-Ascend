@@ -43,18 +43,20 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **C=24** | — | **1,301.33 tok/s** | — | 65.97 tok/s | **300.5 ms** |
 | **C=32** | 499.11 tok/s | **1,467.96 tok/s** | **2.94×** | 54.72 tok/s | **517.5 ms** |
 
-### Cold Prefix (`APC = 0%`) & Full 3-Stage Coding Agent Benchmarks (OASP)
+### Cold Prefix (`APC = 0%`) & Coding Agent Benchmarks (`ominix-api` OASP vs. OpenAI Chat Completions)
 
 | Workload | `vLLM-Ascend` | **OminiX DS4F Ascend v6** | **Notes / Speedup** |
 | :--- | :---: | :---: | :--- |
 | **`throughput` Cold `C=1` / `C=8`** | 45.27 / 210.46 tok/s | **124.38 (`49.8 ms` TTFT) / 658.15 tok/s** | **2.75× / 3.13×** |
 | **`perf` Cold `C=1` / `C=8`** | 48.09 / 171.13 tok/s | **126.20 (`59.6 ms` TTFT) / 641.46 tok/s** | **2.62× / 3.75×** |
-| **Live `octos` 2.1.0 `C=8` (8 tasks)** | 8/8 (`125.1 s`, `246.5 t/s`) | **8/8 (`75.8 s`, `418.1 t/s`)** | **1.70× tok/s** |
-| **Terminal-Bench 2.1 (`87` tasks, `N=4`, `low`)** | — | **`50/87` (`57.47%`)**, `4h 31m` | 0 backend errors |
-| **AlgoTune `algo20` (`20` tasks, `N=1`, `low`)** | — | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**), `6h 26m` | 0 backend errors |
-| **Frontier-CS `fcs20` (`20` tasks, `N=2`, `low`)** | — | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`), `4h 18m` | 0 backend errors |
+| **`octos` 2.1.0 `C=8` — `ominix-api` OASP WS** | 8/8 (`125.1 s`, `3.84 t/m`, `246.5 t/s`) | **8/8 (`71.0 s`, `6.76 t/m`, `442.4 t/s`)** | **1.76× wall / 1.79× tok/s vs vLLM OASP; `-89.3%` wire (`264 KB`)** |
+| **`octos` 2.1.0 `C=8` — `ominix-api` OpenAI HTTP (default CLI)** | 8/8 (`240.2 s`, `2.00 t/m`, `150.9 t/s`) | **8/8 (`115.7 s`, `4.15 t/m`, `410.4 t/s`)** | OASP = **1.92×** (vLLM) / **1.63×** (OminiX) faster wall; **`3.38×` combined** |
+| **`octos` 2.1.0 `C=8` — `ominix-api` OpenAI HTTP (matched `low`)** | — | **8/8 (`62.8 s`, `7.64 t/m`, `446.9 t/s`)** | Parity (`~445 t/s`, `97.3%` APC) on loopback; `1,960 KB` (`7.4×`) wire |
+| **Terminal-Bench 2.1 (`87` tasks, `N=4`, `low`, OASP)** | — | **`50/87` (`57.47%`)**, `4h 31m` | 0 backend errors |
+| **AlgoTune `algo20` (`20` tasks, `N=1`, `low`, OASP)** | — | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**), `6h 26m` | 0 backend errors |
+| **Frontier-CS `fcs20` (`20` tasks, `N=2`, `low`, OASP)** | — | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`), `4h 18m` | 0 backend errors |
 
-Full 3-stage run telemetry (`15h 15m` continuous uptime): **`18,688,687` tokens served** (`11.60M` prompt + `7.09M` generated), **`98.97%` APC hit rate**, **`3.423 tok/step` DSpark accept**, **`14` lossless KV preemptions**, **0 `ERROR` / 0 `FATAL`**.
+Full 2×2 `C=8` & `C=4` OASP vs. `ominix-api` OpenAI Chat Completions table, raw JSONs ([octos_ab/](docs/benchmarks/octos_ab/)), and 127-trial full-suite telemetry (`15h 15m`, `18.69M` computed tokens, `98.97%` APC hit rate, `3.423 tok/step` DSpark accept, `14` lossless KV preemptions, `0` errors): [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md). Reproduce the local 8-task A/B suite with [scripts/bench_octos.py](scripts/bench_octos.py).
 
 ---
 
