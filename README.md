@@ -108,9 +108,9 @@ curl -fsS http://127.0.0.1:8000/health
 ```
 
 ### 4. Run Behind `OminiX-API` (OpenAI HTTP, Responses API, OASP WS/UDS)
-Build `ominix-api` from [OminiX-API](https://github.com/OminiX-ai/OminiX-API) (`feat/ascend-8x910b-oasp` branch):
+Build `ominix-api` from [OminiX-API](https://github.com/OminiX-ai/OminiX-API) (`main`):
 ```bash
-git clone -b feat/ascend-8x910b-oasp https://github.com/OminiX-ai/OminiX-API.git
+git clone https://github.com/OminiX-ai/OminiX-API.git
 cd OminiX-API
 cargo build --release --manifest-path ascend-vllm/Cargo.toml
 ```
