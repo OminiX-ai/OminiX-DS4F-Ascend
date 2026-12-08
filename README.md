@@ -6,6 +6,7 @@ The Ascend counterpart to [OminiX-ds4f-cluster](https://github.com/OminiX-ai/Omi
 
 - **Crate guide:** [deepseek-v41-ascend/README.md](deepseek-v41-ascend/README.md)
 - **Architecture guide:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Full 3-Stage Agent Benchmark Reference & Raw CSVs:** [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) ([TB2.1](docs/benchmarks/tb21_low_20261207.csv) · [Algo20](docs/benchmarks/algo20_low_20261207.csv) · [FCS20](docs/benchmarks/fcs20_low_20261207.csv))
 - **ADRs:**
   - [ADR-0001: CANN 9.3 Kernel Fusion, Ascend C AIV Kernels, NEON Engram & NUMA](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)
   - [ADR-0002: 100% Byte-Identical Determinism & Deep AIV Fusions](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)
