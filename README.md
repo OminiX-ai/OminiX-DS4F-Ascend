@@ -2,7 +2,7 @@
 
 Pure-Rust + standalone Ascend C (`dav-c220-vec`) inference engine for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + `188.84 GiB` CPU-offloaded INT8+E8M0 Engram) on **8× Huawei Ascend 910B1** (Atlas 800T A2, CANN `9.3.0`) — **zero Python, zero PyTorch, zero Triton, zero Docker**, with **100% byte-identical deterministic inference** by default (`HCCL_DETERMINISTIC=true`, `DSpark MTP K=5 == K=0`, cross-topology `APC cold == warm`).
 
-The Ascend counterpart to `OminiX-ds4f-cluster` (Apple Silicon MLX/Metal).
+The Ascend counterpart to [OminiX-ds4f-cluster](https://github.com/OminiX-ai/OminiX-ds4f-cluster) (Apple Silicon MLX/Metal).
 
 - **Crate guide:** [deepseek-v41-ascend/README.md](deepseek-v41-ascend/README.md)
 - **Architecture guide:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
@@ -11,12 +11,13 @@ The Ascend counterpart to `OminiX-ds4f-cluster` (Apple Silicon MLX/Metal).
   - [ADR-0002: 100% Byte-Identical Determinism & Deep AIV Fusions](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)
   - [ADR-0003: Async CPU–NPU Pipelining, Fast Startup & TBO Roofline](docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md)
   - [ADR-0004: MC2 Verdict, ZeroSync Prefill, mHC/KV AIV Fusions, Adaptive `spec_k` & Sub-30s Startup](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md)
+  - [ADR-0005: Long-Context QSLI Dirty-Workspace Fix, Lossless KV-OOM Preemption & Full-Suite Validation](docs/adr/ADR-0005-long-context-qsli-workspace-and-kv-preemption.md)
 
 ---
 
 ## Benchmarks (8× Ascend 910B1 Atlas 800T A2, 100% Byte-Identical)
 
-All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `max_tokens=256`, `effort=20`, DSpark MTP + APC enabled on both engines). 8-NPU weight loading completes in **`18.6–23.8 s/card`** (**`26.6–30.0 s` engine ready**, **`39 s` full live boot** incl. 40 pre-captured `AclGraph`s).
+All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `max_tokens=256`, `effort=20`, DSpark MTP + APC enabled on both engines). 8-NPU weight loading completes in **`18.6–23.8 s/card`** (**`26.6–30.0 s` engine ready**, **`38–39 s` full live boot** incl. 40 pre-captured `AclGraph`s).
 
 ### `throughput` Mode (`DP2 / TP4 / EP8`, Shared Prefix APC = 94.7%)
 
@@ -41,48 +42,102 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **C=24** | — | **1,301.33 tok/s** | — | 65.97 tok/s | **300.5 ms** |
 | **C=32** | 499.11 tok/s | **1,467.96 tok/s** | **2.94×** | 54.72 tok/s | **517.5 ms** |
 
-### Cold Prefix (`APC = 0%`) & Live `octos` Coding Agent (`C=8`, OASP)
+### Cold Prefix (`APC = 0%`) & Full 3-Stage Coding Agent Benchmarks (OASP)
 
-| Workload | `vLLM-Ascend` | **OminiX DS4F Ascend v6** | **Speedup** |
-| :--- | :---: | :---: | :---: |
+| Workload | `vLLM-Ascend` | **OminiX DS4F Ascend v6** | **Notes / Speedup** |
+| :--- | :---: | :---: | :--- |
 | **`throughput` Cold `C=1` / `C=8`** | 45.27 / 210.46 tok/s | **124.38 (`49.8 ms` TTFT) / 658.15 tok/s** | **2.75× / 3.13×** |
 | **`perf` Cold `C=1` / `C=8`** | 48.09 / 171.13 tok/s | **126.20 (`59.6 ms` TTFT) / 641.46 tok/s** | **2.62× / 3.75×** |
-| **Live `octos` 2.1.0 `C=8` (8 tasks)** | 8/8 (`125.1 s`, `65.5 s` med, `246.5 t/s`) | **8/8 (`75.8 s`, `47.31 s` med, `418.1 t/s`)** | **1.70× tok/s** |
+| **Live `octos` 2.1.0 `C=8` (8 tasks)** | 8/8 (`125.1 s`, `246.5 t/s`) | **8/8 (`75.8 s`, `418.1 t/s`)** | **1.70× tok/s** |
+| **Terminal-Bench 2.1 (`87` tasks, `N=4`, `low`)** | — | **`50/87` (`57.47%`)**, `4h 31m` | 0 backend errors |
+| **AlgoTune `algo20` (`20` tasks, `N=1`, `low`)** | — | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**), `6h 26m` | 0 backend errors |
+| **Frontier-CS `fcs20` (`20` tasks, `N=2`, `low`)** | — | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`), `4h 18m` | 0 backend errors |
+
+Full 3-stage run telemetry (`15h 15m` continuous uptime): **`18,688,687` tokens served** (`11.60M` prompt + `7.09M` generated), **`98.97%` APC hit rate**, **`3.423 tok/step` DSpark accept**, **`14` lossless KV preemptions**, **0 `ERROR` / 0 `FATAL`**.
 
 ---
 
-## Quickstart
+## Reproducible End-to-End Setup & Verification
 
-### 1. Build
+### Prerequisites
+- **Hardware:** 8× Huawei Ascend 910B1 (64 GiB HBM each, Atlas 800T A2, `aarch64` Linux) with `>= 512 GiB` host RAM (for CPU-offloaded Engram tables).
+- **Software:** Huawei CANN `9.3.0` (`ccec` + `ld.lld` + `libascendcl.so` + `libhccl.so` + `libopapi_transformer.so`), `g++` (for C++ stdlib headers used by `ccec`), Rust `1.85+` (`cargo`).
+- **Weights:** `DeepSeek-V4.1-Flash-1017-w4a8` safetensors directory (`DSV41_MODEL_DIR`).
+
+### 1. Clone, Build & Run Unit Tests
 ```bash
-export ASCEND_HOME_PATH=/data/cann/cann-9.3.0.P257
-export ASCEND_OPP_PATH=${ASCEND_HOME_PATH}/opp
-export ASCEND_AICPU_PATH=${ASCEND_HOME_PATH}
+git clone https://github.com/OminiX-ai/OminiX-ds4f-ascend.git
+cd OminiX-ds4f-ascend
 
+# Point to your CANN 9.3 installation (auto-detects /usr/local/Ascend/ascend-toolkit/latest if installed there)
+export ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest
+export ASCEND_OPP_PATH="${ASCEND_HOME_PATH}/opp"
+export ASCEND_AICPU_PATH="${ASCEND_HOME_PATH}"
+
+# Compiles the 16 Ascend C dav-c220-vec AIV kernels via ccec + all pure-Rust binaries
+cargo test  --release --lib
 cargo build --release --bins
 ```
 
-### 2. Start & Switch Modes
+### 2. Verify 100% Byte-Identical Parity & DSpark Speculative Equivalence
+Reference golden logprobs are bundled in [deepseek-v41-ascend/assets/golden_vllm_ref.json](deepseek-v41-ascend/assets/golden_vllm_ref.json):
 ```bash
-# throughput (DP2/TP4/EP8) or perf (DP1/TP8/EP8)
-./scripts/ominix-ascend-ctl.sh start throughput
-./scripts/ominix-ascend-ctl.sh switch perf
-./scripts/ominix-ascend-ctl.sh status
+export DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+export HCCL_DETERMINISTIC=true
+
+./target/release/dsv41-parity-check "$DSV41_MODEL_DIR" throughput --byte-exact
+# Expected: det(R1==R2)=6/6 | spec(K5==K0)=6/6 | avg_K5_tps ~189 tok/s
 ```
 
-### 3. Run Behind `OminiX-API` (OpenAI HTTP, Responses API, OASP WS/UDS)
-Ready-to-use environment profiles live in [config/](config/):
-- **Single-backend (`OminiX-ds4f-ascend` only)**:
+### 3. Start & Switch Modes
+[scripts/ominix-ascend-ctl.sh](scripts/ominix-ascend-ctl.sh) auto-detects the built binary, CANN toolkit path, and host primary NIC/IP (`HCCL_IF_IP` / `HCCL_SOCKET_IFNAME`):
+```bash
+export DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+
+./scripts/ominix-ascend-ctl.sh start throughput   # DP2 / TP4 / EP8 (default)
+./scripts/ominix-ascend-ctl.sh status
+./scripts/ominix-ascend-ctl.sh switch perf        # DP1 / TP8 / EP8 (lowest C=1 latency)
+```
+
+Verify inference & throughput benchmark:
+```bash
+curl -fsS http://127.0.0.1:8000/health
+./target/release/dsv41-bench \
+  --url http://127.0.0.1:8000 --model dsv41 --max-tokens 256 \
+  --shared --effort 20 --concurrencies 1,4,8,16,32,64
+```
+
+### 4. Run Behind `OminiX-API` (OpenAI HTTP, Responses API, OASP WS/UDS)
+Build `ominix-api` from [OminiX-API](https://github.com/OminiX-ai/OminiX-API) (`feat/ascend-8x910b-oasp` branch):
+```bash
+git clone -b feat/ascend-8x910b-oasp https://github.com/OminiX-ai/OminiX-API.git
+cd OminiX-API
+cargo build --release --manifest-path ascend-vllm/Cargo.toml
+```
+Launch with ready-to-use profiles in [config/](config/):
+- **Single-backend (`OminiX-ds4f-ascend` only):**
   ```bash
-  source config/ominix-api-ascend.env
-  ominix-api
+  source /path/to/OminiX-ds4f-ascend/config/ominix-api-ascend.env
+  ./ascend-vllm/target/release/ominix-api
+  curl -fsS http://127.0.0.1:8088/readyz
   ```
-- **Dual-backend (`OminiX-ds4f-ascend` + `OminiX-ds4f-cluster` Apple Silicon MLX)**:
+- **Dual-backend (`OminiX-ds4f-ascend` + `OminiX-ds4f-cluster` Apple Silicon MLX):**
   ```bash
-  source config/ominix-api-dual.env
-  ominix-api
+  export OMINIX_RESPONSES_UPSTREAM_URL="http://<mac-coordinator-ip>:8013"
+  source /path/to/OminiX-ds4f-ascend/config/ominix-api-dual.env
+  ./ascend-vllm/target/release/ominix-api
   ```
   Routes `"model": "dsv41-ascend"` to Ascend 8×910B1 and `"model": "dsv41-mlx"` to Apple Silicon MLX over the same `:8088` gateway and `~/.ominix/oasp.sock`.
+
+### 5. Reproduce the 3-Stage Coding Agent Benchmark Suite (TB2.1 + Algo20 + FCS20)
+From a Harbor + Docker evaluation host with `octos` built and `OASP_BASE_URL` pointing to `ominix-api :8088`:
+```bash
+OASP_BASE_URL=http://<ascend-host>:8088 \
+OCTOS_LINUX_BIN=/path/to/octos \
+HARBOR_DIR=/path/to/harbor-workspace \
+EFFORT=low \
+  ./scripts/bench-agent-suite.sh
+```
 
 ## License
 
