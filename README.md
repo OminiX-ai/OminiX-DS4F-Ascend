@@ -43,20 +43,19 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **C=24** | — | **1,301.33 tok/s** | — | 65.97 tok/s | **300.5 ms** |
 | **C=32** | 499.11 tok/s | **1,467.96 tok/s** | **2.94×** | 54.72 tok/s | **517.5 ms** |
 
-### Cold Prefix (`APC = 0%`) & Coding Agent Benchmarks (`ominix-api` OASP vs. OpenAI Chat Completions)
+### Cold Prefix (`APC = 0%`) & Coding Agent Benchmarks (Native OASP vs. OpenAI Chat Completions)
 
-| Workload | `vLLM-Ascend` | **OminiX DS4F Ascend v6** | **Notes / Speedup** |
+| Workload | Baseline / Comparison | **OminiX DS4F Ascend v6 (Native OASP)** | **Notes / Speedup** |
 | :--- | :---: | :---: | :--- |
-| **`throughput` Cold `C=1` / `C=8`** | 45.27 / 210.46 tok/s | **124.38 (`49.8 ms` TTFT) / 658.15 tok/s** | **2.75× / 3.13×** |
-| **`perf` Cold `C=1` / `C=8`** | 48.09 / 171.13 tok/s | **126.20 (`59.6 ms` TTFT) / 641.46 tok/s** | **2.62× / 3.75×** |
-| **`octos` 2.1.0 `C=8` — `ominix-api` OASP WS** | 8/8 (`125.1 s`, `3.84 t/m`, `246.5 t/s`) | **8/8 (`71.0 s`, `6.76 t/m`, `442.4 t/s`)** | **1.76× wall / 1.79× tok/s vs vLLM OASP; `-89.3%` wire (`264 KB`)** |
-| **`octos` 2.1.0 `C=8` — `ominix-api` OpenAI HTTP (default CLI)** | 8/8 (`240.2 s`, `2.00 t/m`, `150.9 t/s`) | **8/8 (`115.7 s`, `4.15 t/m`, `410.4 t/s`)** | OASP = **1.92×** (vLLM) / **1.63×** (OminiX) faster wall; **`3.38×` combined** |
-| **`octos` 2.1.0 `C=8` — `ominix-api` OpenAI HTTP (matched `low`)** | — | **8/8 (`62.8 s`, `7.64 t/m`, `446.9 t/s`)** | Parity (`~445 t/s`, `97.3%` APC) on loopback; `1,960 KB` (`7.4×`) wire |
+| **`throughput` Cold `C=1` / `C=8`** | `vLLM-Ascend` 45.27 / 210.46 tok/s | **124.38 (`49.8 ms` TTFT) / 658.15 tok/s** | **2.75× / 3.13×** |
+| **`perf` Cold `C=1` / `C=8`** | `vLLM-Ascend` 48.09 / 171.13 tok/s | **126.20 (`59.6 ms` TTFT) / 641.46 tok/s** | **2.62× / 3.75×** |
+| **`30.4K`-tok Agents under KV Churn (`tool_wait`, matched `low`)** | `ominix-api` OpenAI HTTP: `5,101.6 ms` TTFT, `5,792 ms` turn, **`0.0%` hit** | **Native OASP + HBM Pin: `118.7 ms` TTFT, `672 ms` turn, `99.43%` hit** | **`42.98×` TTFT · `8.62×` turn · `158.8×` less wire (`2.6 KB`)** |
+| **`octos` 2.1.0 `C=8` (zero KV pressure, matched `low`)** | `vLLM` OASP `125.1 s` (`246.5 t/s`) · OminiX OpenAI `66.6 s` (`427.8 t/s`, `89.2%` hit) | **8/8 (`67.6–68.5 s`, `444.7 t/s`, `90.6%` hit / `97.7%` APC)** | **`1.85×` wall vs vLLM OASP · `+4.0%` tok/s & `-89%` wire vs matched OpenAI** (`1.71×` vs default CLI OpenAI `115.7 s`) |
 | **Terminal-Bench 2.1 (`87` tasks, `N=4`, `low`, OASP)** | — | **`50/87` (`57.47%`)**, `4h 31m` | 0 backend errors |
 | **AlgoTune `algo20` (`20` tasks, `N=1`, `low`, OASP)** | — | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**), `6h 26m` | 0 backend errors |
 | **Frontier-CS `fcs20` (`20` tasks, `N=2`, `low`, OASP)** | — | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`), `4h 18m` | 0 backend errors |
 
-Full 2×2 `C=8` & `C=4` OASP vs. `ominix-api` OpenAI Chat Completions table, raw JSONs ([octos_ab/](docs/benchmarks/octos_ab/)), and 127-trial full-suite telemetry (`15h 15m`, `18.69M` computed tokens, `98.97%` APC hit rate, `3.423 tok/step` DSpark accept, `14` lossless KV preemptions, `0` errors): [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md). Reproduce the local 8-task A/B suite with [scripts/bench_octos.py](scripts/bench_octos.py).
+Full native OASP KV-pressure & `octos C=8` tables, raw JSONs ([octos_ab/](docs/benchmarks/octos_ab/)), and 127-trial full-suite telemetry (`15h 15m`, `18.69M` computed tokens, `98.97%` APC hit rate, `3.423 tok/step` DSpark accept, `14` lossless KV preemptions, `0` errors): [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md). Reproduce with [scripts/bench_oasp_kv_pressure.py](scripts/bench_oasp_kv_pressure.py) and [scripts/bench_octos.py](scripts/bench_octos.py).
 
 ---
 
