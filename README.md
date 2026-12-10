@@ -6,7 +6,7 @@ The Ascend counterpart to [OminiX-ds4f-cluster](https://github.com/OminiX-ai/Omi
 
 - **Crate guide:** [deepseek-v41-ascend/README.md](deepseek-v41-ascend/README.md)
 - **Architecture guide:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Full 3-Stage Agent Benchmark Reference & Raw CSVs:** [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) ([TB2.1](docs/benchmarks/tb21_low_20261207.csv) · [Algo20](docs/benchmarks/algo20_low_20261207.csv) · [FCS20](docs/benchmarks/fcs20_low_20261207.csv))
+- **Full 3-Stage Agent Benchmark Reference & Raw CSVs:** [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) ([TB2.1 OASP](docs/benchmarks/tb21_native_oasp_low_20261209.csv) · [TB2.1 OpenAI](docs/benchmarks/tb21_openai_matched_low_20261209.csv) · [TB2.1 Dec 7](docs/benchmarks/tb21_low_20261207.csv) · [Algo20](docs/benchmarks/algo20_low_20261207.csv) · [FCS20](docs/benchmarks/fcs20_low_20261207.csv))
 - **ADRs:**
   - [ADR-0001: CANN 9.3 Kernel Fusion, Ascend C AIV Kernels, NEON Engram & NUMA](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)
   - [ADR-0002: 100% Byte-Identical Determinism & Deep AIV Fusions](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)
@@ -52,7 +52,7 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **`30.4K`-tok Agents under KV Churn (`tool_wait`, matched `low`)** | `ominix-api` OpenAI HTTP: `5,101.6 ms` TTFT, `5,792 ms` turn, **`0.0%` hit** | **Native OASP + HBM Pin: `118.7 ms` TTFT, `672 ms` turn, `99.43%` hit** | **`42.98×` TTFT · `8.62×` turn · `158.8×` less wire (`2.6 KB`)** |
 | **`octos` 2.1.0 `C=16` (`16` real agents, matched `low`)** | `ominix-api` OpenAI HTTP `98.7 s` (`66.0 s` med, `9.72 t/m`, `664.7 t/s`, `88.8%` hit) | **16/16 (`79.5 s`, `51.5 s` med, `12.08 t/m`, `717.5 t/s`, `90.3%` hit)** | **`1.24×` wall · `1.28×` median · `+7.9%` tok/s · `-9%` calls** |
 | **`octos` 2.1.0 `C=8` (zero KV pressure, matched `low`)** | `vLLM` OASP `125.1 s` (`246.5 t/s`) · OminiX OpenAI `58.7–66.6 s` (`428–506 t/s`) | **8/8 (`67.6–68.5 s`, `444.7 t/s`, `90.6%` hit / `97.7%` APC)** | **`1.85×` wall vs vLLM OASP · parity vs matched OpenAI (`-89%` wire)** |
-| **Terminal-Bench 2.1 (`87` tasks, `N=4`, `low`, OASP)** | — | **`50/87` (`57.47%`)**, `4h 31m` | 0 backend errors |
+| **Terminal-Bench 2.1 (`87` tasks, `N=4`, matched `low`)** | `ominix-api` OpenAI HTTP: `49/87` (`56.3%`, `4h 20m`, `335.7 s` med, `17` timeouts; clean 80: `47/80` `58.8%`) | **Native OASP: `51/87` (`58.6%`, `3h 24m`, `181.0 s` med, `9` timeouts; clean 80: `51/80` `63.8%`)** | **`+5.0 pp` clean pass · `1.63×` clean med (`1.28×` raw wall) · `-31%` out tok · `0` errors** |
 | **AlgoTune `algo20` (`20` tasks, `N=1`, `low`, OASP)** | — | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**), `6h 26m` | 0 backend errors |
 | **Frontier-CS `fcs20` (`20` tasks, `N=2`, `low`, OASP)** | — | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`), `4h 18m` | 0 backend errors |
 
