@@ -1,97 +1,127 @@
 # DeepSeek-V4.1-Flash on 8× Ascend 910B1 — Full 3-Stage Coding Agent Benchmark Reference
 
-Complete, reproducible reference results for **OminiX DS4F Ascend v6** (Pure-Rust CANN 9.3, zero Python, 100% byte-identical `HCCL_DETERMINISTIC=true`, `throughput` DP2/TP4/EP8 + DSpark MTP `K=5/4/3`) serving **DeepSeek-V4.1-Flash-1017-w4a8** behind **OminiX-API** (OASP/1.0-draft) on an 8× Huawei Ascend 910B1 Atlas 800T A2 server.
+Complete, reproducible reference results for **OminiX DS4F Ascend v6** (Pure-Rust CANN 9.3, zero Python, 100% byte-identical `HCCL_DETERMINISTIC=true`, `throughput` DP2/TP4/EP8 + DSpark MTP `K=5/4/3`) serving **DeepSeek-V4.1-Flash-1017-w4a8** behind **OminiX-API** (OpenAI HTTP `/v1/chat/completions` & Native OASP `/v1/oasp/ws` + HBM KV pinning) on an 8× Huawei Ascend 910B1 Atlas 800T A2 server.
 
-## Test Configuration & Provenance
+---
+
+## 1. Full 127-Task Head-to-Head A/B: Matched OpenAI HTTP vs. Native OASP v2 (`20261210-1925`)
+
+All 3 coding-agent benchmark suites (**Terminal-Bench 2.1**, **AlgoTune `algo20`**, **Frontier-CS `fcs20`** — **127 tasks per arm**) were run end-to-end against the exact same `dsv41-ascend-serve` engine, `ominix-api` gateway, and `octos 2.1.0` harness at strictly matched `EFFORT=low`, varying only the transport (**OpenAI Chat Completions HTTP** vs. **Native OASP v2 WebSocket + HBM KV pinning + fits-first DP routing + reasoning context management**).
+
+### Test Configuration & Provenance
 
 | Component | Exact Version / Setting |
 | :--- | :--- |
 | **Hardware** | 8× Huawei Ascend 910B1 (`64 GiB` HBM/card, Atlas 800T A2), 192-core Kunpeng-920, 1.5 TiB RAM |
 | **CANN Runtime** | Huawei CANN `9.3.0.P257` (zero Python, zero PyTorch, zero Docker on NPU host) |
 | **Model** | `DeepSeek-V4.1-Flash-1017-w4a8` (`492.49 GiB`: `303.65 GiB` NPU W4A8/W8A8/BF16 + `188.84 GiB` CPU Engram) |
-| **Inference Engine** | `dsv41-ascend-serve` (`OminiX-Ascend@132ad30` / `OminiX-ds4f-ascend@ee32364`), `throughput` DP2/TP4/EP8, DSpark MTP `K=5`, `max_model_len=79744` |
-| **Gateway & Protocol** | `ominix-api` (`OminiX-API@main`), OASP/1.0-draft streaming over HTTP/WS |
-| **Agent Harness** | `octos 2.1.0` (`505513520`, sha256 `13e360429bd3...`) + `octoscode 0.4.0-rc.1` (`a506060a5`), Harbor 0.24, `EFFORT=low` |
-| **Run Stamp / Window** | `20261207-0256` (`2026-12-07 02:56 UTC` → `18:11 UTC`, **`15h 15m 12s`** total continuous runtime) |
+| **Inference Engine** | `dsv41-ascend-serve` (`OminiX-ds4f-ascend@302bbbe`), `throughput` DP2/TP4/EP8, DSpark MTP `K=5/4/3`, `max_model_len=79744` |
+| **Gateway & Protocol** | `ominix-api` (`OminiX-API@main`), OpenAI HTTP `/v1/chat/completions` vs. Native OASP WS `/v1/oasp/ws` |
+| **Agent Harness** | `octos 2.1.0` (`sha256: 13e360429bd3...`) + `octoscode 0.4.0-rc.1`, Harbor 0.24, matched `EFFORT=low` |
+| **Run Window** | `20261210-1925` (`2026-12-10 19:25 UTC` → `2026-12-11 15:44 UTC`, **`20h 19m 16s`** continuous 5-stage run; matched OpenAI TB2.1 from `20261209-1602`) |
 
-## Executive Summary (All 3 Stages)
+### Executive Summary (All 127 Matched Tasks)
 
-| Stage | Suite | Trials | Concurrency | Wall Runtime | Headline Score | LLM Calls | Input Tokens | Cached % | Output Tokens | Median Task | Timeouts | Backend Errors |
-| :--- | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1/3** | **Terminal-Bench 2.1** | 87 / 87 | `N=4` | `4h 30m 51s` | **`50/87` (`57.47%`)**, mean `0.575` | 2,126 | 46,895,410 | 82.8% | 2,655,684 | 357.8 s | 15 | **0** |
-| **2/3** | **AlgoTune `algo20`** | 20 / 20 | `N=1` | `6h 26m 24s` | **Mean `2.658x`** (`11/20` valid `>=1x`, `5/20` `>1x`; clipped HMean **`1.229x`**, GMean **`1.551x`**, max **`21.57x`**) | 974 | 31,940,126 | 97.8% | 1,079,929 | 524.9 s | 1 | **0** |
-| **3/3** | **Frontier-CS `fcs20`** | 20 / 20 | `N=2` | `4h 17m 42s` | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`) | 593 | 13,810,314 | 89.0% | 2,326,074 | 1742.0 s | 10 | **0** |
-| **Total** | **3-Stage Full Suite** | **127 / 127** | — | **`15h 15m 12s`** | **All 127 trials scored cleanly** | **3,693** | **92,645,850** | **88.9%** | **6,061,687** | — | 26 | **0** |
+| Suite | Transport | Scored | Mean Score (All / Scored) | Nonzero (`>0`) | Wall-Clock | Median / Avg Agent | LLM Calls | Input Tokens (Weighted / Med Hit) | Output Tokens | Timeouts / Backend Err |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **TB2.1** (`87`, `N=4`) | Matched OpenAI HTTP (`20261209`) | `86/87` | `56.32%` / `56.98%` | `49` | `4h 19m 58s` | `335.7 s` / `617.3 s` | `2,321` | `56.91M` (`90.06%` / `93.77%`) | `3.31M` | `17` / `0` (`1` apt-get) |
+| **TB2.1** (`87`, `N=4`) | **Native OASP v2** (`20261210`) | **`87/87`** | **`60.92%` / `60.92%`** | **`53`** | **`3h 39m 42s`** | **`326.6 s` / `541.0 s`** | **`2,061`** | `60.74M` (`83.70%` / `93.43%`) | **`2.12M`** | **`11`** / **`0`** |
+| **Algo20** (`20`, `N=1`) | Matched OpenAI HTTP (`20261210`) | `19/20` | `2.678×` / `2.819×` | `13` (`8` `>1×`) | `5h 16m 06s` | `376.6 s` / `643.5 s` | `850` | `29.33M` (`97.15%` / `95.67%`) | `0.87M` | `0` (`1` verifier TO) / `0` |
+| **Algo20** (`20`, `N=1`) | **Native OASP v2** (`20261210`) | **`20/20`** | **`3.882×` / `3.882×`** | `9` (`6` `>1×`) | **`2h 22m 31s`** | **`255.5 s` / `305.9 s`** | **`479`** | `15.40M` (`97.69%` / `95.78%`) | **`0.40M`** | **`0`** / **`0`** |
+| **FCS20** (`20`, `N=2`) | Matched OpenAI HTTP (`20261210`) | `18/20` | `0.1765` / `0.1961` | `8` | `4h 31m 44s` | `1800.1 s` / `1533.6 s` | `788` | `22.73M` (`94.96%` / `95.82%`) | `2.43M` | `12` (`1` verifier TO) / `0` |
+| **FCS20** (`20`, `N=2`) | **Native OASP v2** (`20261210`) | **`19/20`** | **`0.2248` / `0.2367`** | **`12`** | **`4h 28m 54s`** | `1800.1 s` / `1531.1 s` | `831` | **`38.42M`** (**`97.14%` / `97.61%`**) | **`2.03M`** | `13` (`0` verifier TO) / **`0`** |
+| **Total (`127` tasks)** | **OpenAI HTTP → Native OASP v2** | **`123 → 126`** | **Higher on all 3 suites** | **`70 → 74`** | **`14h 08m → 10h 31m` (`1.34×`)** | — | **`3,959 → 3,371` (`-14.9%`)** | `108.98M → 114.56M` (`90.09%` hit) | **`6.62M → 4.56M` (`-31.1%`)** | **`31 → 24` TOs · `0` backend err** |
 
-### Server-Side NPU Engine Telemetry (`dsv41-ascend-serve` `/metrics`)
+### Server-Side NPU Engine Telemetry (`20261210-1925`, `20h 19m` Continuous 5-Stage Run, `167` Trials)
 
-- **Stability:** **0 `ERROR` / 0 `FATAL`** events across 15h 15m continuous serving.
-- **Engine steps:** `1,202,296` total forward steps (`11,597,788` non-cached prefill tokens + `7,090,899` generated tokens = **`18,688,687`** computed tokens).
-- **DSpark speculative decoding:** `2,067,035` verify steps, `7,075,934` accepted tokens (**`3.423 tok/step`** average acceptance).
-- **Automatic Prefix Cache (APC):** `83,496,448 / 84,368,640` chunks hit (**`98.97%`** hit rate).
-- **KV-cache pressure management:** `14` lossless LIFO preemptions (including `65,660`-token contexts) cleanly resumed without drops or livelocks.
+- **Stability:** **0 `ERROR` / 0 `FATAL` / 0 restarts / 0 context-overflow crashes** across `20h 19m 16s` continuous serving (`167` total trials across all 5 stages).
+- **Engine steps & compute:** `1,793,095` total forward steps (`15,844,401` non-cached prefill tokens + `9,635,296` generated tokens = **`25,479,697` computed tokens**).
+- **DSpark speculative decoding:** `2,679,110` verify steps, `9,617,536` accepted tokens (**`3.590 tok/step`** average acceptance).
+- **Automatic Prefix Cache (APC):** `158,726,912 / 159,906,048` chunks hit (**`99.26%`** server-wide hit rate).
+- **HBM KV Pinning & Preemption:** `3,295` OASP pin operations, **`0` pinned blocks / `0` pinned contexts leaked** post-run; `26` lossless LIFO KV preemptions resumed cleanly without drops.
 
-## Raw Per-Trial Reference CSVs
+### Transparent Engineering Audit of the 127-Task A/B
 
-- **Terminal-Bench 2.1 Full A/B (87 trials each, `20261209-1602`):** [tb21_native_oasp_low_20261209.csv](tb21_native_oasp_low_20261209.csv) · [tb21_openai_matched_low_20261209.csv](tb21_openai_matched_low_20261209.csv)
-- **3-Stage Suite (`20261207-0256`):** [tb21_low_20261207.csv](tb21_low_20261207.csv) · [algo20_low_20261207.csv](algo20_low_20261207.csv) · [fcs20_low_20261207.csv](fcs20_low_20261207.csv)
+1. **Terminal-Bench 2.1 (`87` tasks) — Overflow & DP-Routing Fixes Verified:**
+   - All `6` trials that previously hit `>79,744`-token overflow crashes in `20261209` (`count-dataset-tokens`, `install-windows-3.11`, `make-mips-interpreter`, `path-tracing`, `path-tracing-reverse`, `schemelike-metacircular-eval`) ran with **`0` overflow crashes** in Native OASP v2; both passable tasks (`count-dataset-tokens` in `343.3 s`, `schemelike-metacircular-eval` in `1,849.8 s`) **passed (`1.0`)**.
+   - Overall TB2.1 pass rate rose to **`53/87` (`60.92%`)** vs. **`49/87` (`56.32%`)** on Matched OpenAI HTTP (**`+4.60 pp`**, `W/L/T = 12/8/66`; on the 86 clean paired tasks excluding OpenAI's `bn-fit-modify` `apt-get` failure: **`53/86` `61.63%` vs. `49/86` `56.98%`**), while cutting wall-clock by **`1.18×`** (`-40m 16s`), LLM calls by **`-11.2%`**, and output tokens by **`-36.0%`**.
+   - Token-weighted TB2.1 cache hit improved `+3.25 pp` over pre-fix OASP (`80.45% → 83.70%`) following the fits-first DP routing fix.
+2. **AlgoTune `algo20` (`20` tasks) — Speedup & Distribution Nuance:**
+   - Native OASP v2 completed `20/20` scored (`0` errors, vs. `1 VerifierTimeoutError` on OpenAI) in **`2h 22m 31s`** vs. **`5h 16m 06s`** (**`2.22×` faster wall-clock**, **`2.10×` faster avg agent**, **`-43.6%` LLM calls**, **`-53.8%` output tokens**, **`97.69%` vs. `97.15%` weighted cache hit**).
+   - Mean speedup rose **`+44.9%`** (`3.882×` vs. `2.678×` all-20; `3.882×` vs. `2.819×` scored), driven by breakthrough speedups on `matrix-sqrt` (**`39.541×`** vs. `0.0×`) and `graph-isomorphism` (**`27.795×`** vs. `11.928×`). Note the bimodal variance: OpenAI HTTP achieved `>= 1.0×` on more tasks (`13/20` vs. `9/20`, clipped HMean `1.283×` vs. `1.215×`, GMean `1.634×` vs. `1.585×`, `W/L/T = 3/8/8`).
+3. **Frontier-CS `fcs20` (`20` tasks, `N=2`) — Heavy-Context Throughput Advantage:**
+   - Under the `1,800 s` per-task cap, Native OASP v2 processed **`+69.0%` more prompt tokens** (`38.42M` vs. `22.73M`) at **`97.14%` weighted / `97.61%` median cache hit** (vs. `94.96%` / `95.82%` OpenAI), raising mean score **`+27.4%`** (`0.2248` vs. `0.1765` all-20; `0.2367` vs. `0.1961` scored), lifting nonzero tasks from **`8/20` → `12/20`** (`W/L/T = 6/4/8`), and converting `frontier-cs-120` (`0.5942`), `frontier-cs-14` (`0.1890`), and `frontier-cs-243` (`0.2646`) from `0.0` timeouts into positive scores.
 
-## Stage 2/3 Detailed Per-Task Breakdown: AlgoTune `algo20`
+### Raw Per-Trial Reference CSVs
 
-| Task | Reward (Speedup) | Clipped (`>=1x`) | LLM Calls | Input Tokens | Cached % | Output Tokens | Time (s) | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `battery-scheduling` | **21.5714x** | 21.5714x | 6 | 88,711 | 91.5% | 5,678 | 73.8 | faster |
-| `graph-isomorphism` | **17.8385x** | 17.8385x | 56 | 1,302,403 | 97.3% | 66,066 | 1397.8 | faster |
-| `l0-pruning` | **2.7980x** | 2.7980x | 6 | 63,152 | 95.7% | 3,019 | 39.2 | faster |
-| `cholesky-factorization` | **2.7302x** | 2.7302x | 8 | 96,319 | 94.1% | 4,254 | 77.9 | faster |
-| `optimal-advertising` | **2.2217x** | 2.2217x | 11 | 150,623 | 94.5% | 7,632 | 104.4 | faster |
-| `btsp` | **1.0000x** | 1.0000x | 13 | 161,000 | 95.6% | 7,548 | 360.5 | baseline |
-| `communicability` | **1.0000x** | 1.0000x | 81 | 2,327,294 | 98.0% | 46,416 | 760.0 | baseline |
-| `cumulative-simpson-multid` | **1.0000x** | 1.0000x | 27 | 559,214 | 95.7% | 34,085 | 260.0 | baseline |
-| `fft-convolution` | **1.0000x** | 1.0000x | 4 | 43,999 | 92.5% | 8,339 | 72.9 | baseline |
-| `matrix-sqrt` | **1.0000x** | 1.0000x | 2 | 22,363 | 87.0% | 5,891 | 61.3 | baseline |
-| `spectral-clustering` | **1.0000x** | 1.0000x | 66 | 2,045,274 | 97.7% | 34,736 | 2833.9 | baseline |
-| `affine-transform-2d` | **0.0000x** | 1.0000x | 96 | 3,362,158 | 98.1% | 104,267 | 1470.3 | invalid/0 |
-| `count-riemann-zeta-zeros` | **0.0000x** | 1.0000x | 139 | 6,159,118 | 97.8% | 224,520 | 3600.7 | AgentTimeoutError |
-| `elementwise-integration` | **0.0000x** | 1.0000x | 80 | 2,249,093 | 97.7% | 113,268 | 1028.1 | invalid/0 |
-| `matrix-exponential` | **0.0000x** | 1.0000x | 58 | 1,483,341 | 97.3% | 55,910 | 689.3 | invalid/0 |
-| `ode-nbodyproblem` | **0.0000x** | 1.0000x | 9 | 128,956 | 91.5% | 11,039 | 329.9 | invalid/0 |
-| `polynomial-real` | **0.0000x** | 1.0000x | 131 | 5,608,805 | 98.5% | 142,216 | 1924.4 | invalid/0 |
-| `rocket-landing-optimization` | **0.0000x** | 1.0000x | 19 | 344,893 | 94.0% | 25,513 | 268.8 | invalid/0 |
-| `sparse-eigenvectors-complex` | **0.0000x** | 1.0000x | 37 | 814,658 | 96.4% | 70,149 | 1053.8 | invalid/0 |
-| `unit-simplex-projection` | **0.0000x** | 1.0000x | 125 | 4,928,752 | 98.4% | 109,383 | 2648.8 | invalid/0 |
+- **Full 127-Task Matched A/B (`20261210-1925` + matched TB2.1 `20261209-1602`):**
+  - **Terminal-Bench 2.1 (`87`):** [tb21_native_oasp_v2_low_20261210.csv](tb21_native_oasp_v2_low_20261210.csv) · [tb21_openai_matched_low_20261209.csv](tb21_openai_matched_low_20261209.csv)
+  - **AlgoTune `algo20` (`20`):** [algo20_native_oasp_v2_low_20261210.csv](algo20_native_oasp_v2_low_20261210.csv) · [algo20_openai_matched_low_20261210.csv](algo20_openai_matched_low_20261210.csv)
+  - **Frontier-CS `fcs20` (`20`):** [fcs20_native_oasp_v2_low_20261210.csv](fcs20_native_oasp_v2_low_20261210.csv) · [fcs20_openai_matched_low_20261210.csv](fcs20_openai_matched_low_20261210.csv)
+- **Historical Baselines:**
+  - **Dec 9 Pre-Fix Native OASP TB2.1 (`20261209-1602`):** [tb21_native_oasp_low_20261209.csv](tb21_native_oasp_low_20261209.csv)
+  - **Dec 7 Pre-Native OASP 3-Stage Baseline (`20261207-0256`):** [tb21_low_20261207.csv](tb21_low_20261207.csv) · [algo20_low_20261207.csv](algo20_low_20261207.csv) · [fcs20_low_20261207.csv](fcs20_low_20261207.csv)
 
-## Stage 3/3 Detailed Per-Task Breakdown: Frontier-CS `fcs20`
+---
 
-| Problem | Score (0–1) | LLM Calls | Input Tokens | Cached % | Output Tokens | Time (s) | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `frontier-cs-249` | **0.6028** | 20 | 774,706 | 86.3% | 172,511 | 1684.0 | scored |
-| `frontier-cs-187` | **0.6001** | 39 | 706,874 | 94.6% | 18,959 | 625.2 | scored |
-| `frontier-cs-175` | **0.5848** | 36 | 612,550 | 93.5% | 69,725 | 680.9 | scored |
-| `frontier-cs-158` | **0.5739** | 44 | 1,255,276 | 90.9% | 106,071 | 1505.0 | scored |
-| `frontier-cs-6` | **0.4633** | 38 | 818,674 | 96.7% | 86,699 | 875.0 | scored |
-| `frontier-cs-5` | **0.4562** | 42 | 935,316 | 88.7% | 56,387 | 722.1 | scored |
-| `frontier-cs-50` | **0.4018** | 22 | 330,333 | 89.3% | 69,718 | 985.1 | scored |
-| `frontier-cs-243` | **0.3364** | 80 | 1,947,066 | 93.1% | 126,087 | 1800.1 | AgentTimeoutError |
-| `frontier-cs-183` | **0.3144** | 39 | 691,035 | 89.5% | 40,316 | 1180.3 | scored |
-| `frontier-cs-85` | **0.3000** | 16 | 289,448 | 89.9% | 159,516 | 1800.2 | AgentTimeoutError |
-| `frontier-cs-151` | **0.0321** | 65 | 1,840,616 | 82.7% | 59,725 | 1669.6 | scored |
-| `frontier-cs-11` | **0.0000** | 28 | 534,602 | 95.6% | 163,231 | 1800.5 | AgentTimeoutError |
-| `frontier-cs-113` | **0.0000** | 28 | 535,926 | 93.1% | 136,481 | 1354.3 | 0.0 |
-| `frontier-cs-120` | **0.0000** | 1 | 8,806 | 98.8% | 87 | 1800.2 | AgentTimeoutError |
-| `frontier-cs-14` | **0.0000** | 4 | 72,457 | 95.7% | 162,651 | 1800.2 | AgentTimeoutError |
-| `frontier-cs-145` | **0.0000** | 48 | 1,437,503 | 74.0% | 127,432 | 1800.2 | AgentTimeoutError |
-| `frontier-cs-25` | **0.0000** | 19 | 591,236 | 93.0% | 191,533 | 1800.2 | AgentTimeoutError |
-| `frontier-cs-27` | **0.0000** | 3 | 70,823 | 96.5% | 192,215 | 1800.1 | AgentTimeoutError |
-| `frontier-cs-54` | **0.0000** | 14 | 222,985 | 95.2% | 199,832 | 1800.2 | AgentTimeoutError |
-| `frontier-cs-68` | **0.0000** | 7 | 134,082 | 91.3% | 186,898 | 1800.1 | AgentTimeoutError |
+### Detailed Per-Task Comparison: AlgoTune `algo20` (`20261210-1925`)
 
-## Stage 1/3 Summary Breakdown: Terminal-Bench 2.1 (87 Tasks)
+| Task | OpenAI HTTP Speedup | **Native OASP v2 Speedup** | LLM Calls (OA / OASP) | Cache Hit (OA / OASP) | Agent Time (OA / OASP) | Status (OA / OASP) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `matrix-sqrt` | `0.0000×` | **`39.5410×`** | 12 / 23 | 93.72% / **97.30%** | 126.4 s / 216.2 s | ok / ok |
+| `graph-isomorphism` | `11.9284×` | **`27.7946×`** | 23 / **12** | 95.41% / **95.65%** | 681.0 s / **290.9 s** | ok / ok |
+| `l0-pruning` | **`4.1009×`** | `2.7915×` | 68 / **7** | 97.60% / 95.67% | 367.6 s / **45.9 s** | ok / ok |
+| `spectral-clustering` | **`3.9711×`** | `1.8215×` | 90 / **27** | 96.13% / **96.43%** | 1844.1 s / **265.7 s** | ok / ok |
+| `cholesky-factorization` | `1.1406×` | **`1.4552×`** | 12 / **9** | 96.04% / 95.40% | 46.5 s / 83.5 s | ok / ok |
+| `optimal-advertising` | `1.2365×` | `1.2313×` | 5 / 10 | 91.70% / **94.94%** | 46.9 s / 245.4 s | ok / ok |
+| `fft-convolution` | `1.0000×` | `1.0000×` | 7 / **6** | 95.00% / 94.36% | 42.5 s / **31.3 s** | ok / ok |
+| `matrix-exponential` | `1.0000×` | `1.0000×` | 128 / **51** | 97.18% / **98.52%** | 1491.1 s / **466.1 s** | ok / ok |
+| `ode-nbodyproblem` | `1.0000×` | `1.0000×` | 26 / **14** | 95.43% / 95.14% | 385.7 s / **343.4 s** | ok / ok |
+| `affine-transform-2d` | **`1.0000×`** | `0.0000×` | 88 / 53 | 97.84% / **98.07%** | 847.0 s / 490.2 s | ok / ok |
+| `battery-scheduling` | **`22.3065×`** | `0.0000×` | 23 / 56 | 96.02% / **98.40%** | 221.1 s / 855.0 s | ok / ok |
+| `btsp` | `0.0000×` | `0.0000×` | 14 / 29 | 95.13% / **96.42%** | 201.7 s / 290.4 s | ok / ok |
+| `communicability` | **`2.8009×`** | `0.0000×` | 8 / 10 | 94.46% / **95.27%** | 39.5 s / 109.2 s | ok / ok |
+| `count-riemann-zeta-zeros` | `0.0000×` | `0.0000×` | 8 / 8 | 94.42% / 94.11% | 2330.4 s / **39.0 s** | ok / ok |
+| `cumulative-simpson-multid` | `0.0000×` | `0.0000×` | 19 / 13 | 93.74% / **95.57%** | 137.9 s / 137.9 s | ok / ok |
+| `elementwise-integration` | `0.0000×` | `0.0000×` | 171 / 12 | 98.27% / 95.31% | 2475.8 s / **64.3 s** | ok / ok |
+| `polynomial-real` | **`1.0000×`** | `0.0000×` | 54 / 36 | 97.23% / **97.59%** | 414.3 s / 721.0 s | ok / ok |
+| `rocket-landing-optimization` | *(verifier TO)* | `0.0000×` | 65 / 18 | 96.70% / 95.88% | 520.9 s / 229.3 s | VerifierTimeoutError / ok |
+| `sparse-eigenvectors-complex` | `0.0000×` | `0.0000×` | 25 / 25 | 95.82% / **96.55%** | 630.8 s / 321.0 s | ok / ok |
+| `unit-simplex-projection` | **`1.0782×`** | `0.0000×` | 4 / 60 | 95.52% / **98.86%** | 19.1 s / 873.3 s | ok / ok |
 
-- **Passed (`50/87`, `57.47%`):** `bn-fit-modify`, `break-filter-js-from-html`, `build-cython-ext`, `build-pmars`, `build-pov-ray`, `circuit-fibsqrt`, `code-from-image`, `compile-compcert`, `constraints-scheduling`, `count-dataset-tokens`, `crack-7z-hash`, `custom-memory-heap-crash`, `db-wal-recovery`, `distribution-search`, `dna-assembly`, `extract-elf`, `feal-linear-cryptanalysis`, `financial-document-processor`, `fix-code-vulnerability`, `fix-git`, `git-leak-recovery`, `git-multibranch`, `headless-terminal`, `hf-model-inference`, `kv-store-grpc`, `largest-eigenval`, `log-summary-date-ranges`, `mailman`, `merge-diff-arc-agi-task`, `modernize-scientific-stack`, `mteb-leaderboard`, `multi-source-data-merger`, `nginx-request-logging`, `openssl-selfsigned-cert`, `password-recovery`, `polyglot-c-py`, `portfolio-optimization`, `protein-assembly`, `prove-plus-comm`, `pypi-server`, `pytorch-model-recovery`, `regex-log`, `reshard-c4-data`, `rstan-to-pystan`, `sparql-university`, `sqlite-db-truncate`, `sqlite-with-gcov`, `torch-pipeline-parallelism`, `vulnerable-secret`, `winning-avg-corewars`
-- **Failed (`37/87`, `15` agent timeouts):** `adaptive-rejection-sampler`, `caffe-cifar-10`, `cancel-async-tasks`, `chess-best-move` (AgentTimeoutError), `cobol-modernization`, `configure-git-webserver`, `dna-insert`, `extract-moves-from-video`, `feal-differential-cryptanalysis`, `filter-js-from-html`, `fix-ocaml-gc`, `gcode-to-text` (AgentTimeoutError), `gpt2-codegolf` (AgentTimeoutError), `install-windows-3.11` (AgentTimeoutError), `large-scale-text-editing`, `llm-inference-batching-scheduler` (AgentTimeoutError), `make-doom-for-mips` (AgentTimeoutError), `make-mips-interpreter` (AgentTimeoutError), `mcmc-sampling-stan`, `model-extraction-relu-logits`, `mteb-retrieve`, `overfull-hbox`, `path-tracing` (AgentTimeoutError), `path-tracing-reverse` (AgentTimeoutError), `polyglot-rust-c` (AgentTimeoutError), `pytorch-model-cli`, `query-optimize`, `raman-fitting` (AgentTimeoutError), `regex-chess` (AgentTimeoutError), `sam-cell-seg`, `sanitize-git-repo`, `schemelike-metacircular-eval` (AgentTimeoutError), `torch-tensor-parallelism`, `train-fasttext` (AgentTimeoutError), `tune-mjcf`, `video-processing`, `write-compressor` (AgentTimeoutError)
+### Detailed Per-Task Comparison: Frontier-CS `fcs20` (`20261210-1925`)
 
-## Native Engine-Level OASP A/B Benchmarks: `ominix-api` OASP WebSocket vs. OpenAI Chat Completions
+| Problem | OpenAI HTTP Score | **Native OASP v2 Score** | LLM Calls (OA / OASP) | Cache Hit (OA / OASP) | Agent Time (OA / OASP) | Status (OA / OASP) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `frontier-cs-175` | `0.5848` | **`0.6050`** | 62 / 72 | 97.62% / **97.68%** | 673.4 s / 1137.9 s | ok / ok |
+| `frontier-cs-187` | `0.4629` | **`0.6001`** | 31 / 70 | 96.21% / **98.53%** | 859.2 s / 1800.2 s | ok / AgentTimeoutError |
+| `frontier-cs-120` | `0.0000` | **`0.5942`** | 9 / 36 | 93.17% / **98.01%** | 1800.1 s / **1185.5 s** | AgentTimeoutError / **ok** |
+| `frontier-cs-249` | **`0.5555`** | `0.5303` | 59 / 37 | 97.56% / 95.92% | 1516.5 s / **1429.7 s** | ok / ok |
+| `frontier-cs-5` | `0.3573` | **`0.4334`** | 93 / 50 | 98.11% / 94.37% | 1800.1 s / **1262.9 s** | AgentTimeoutError / **ok** |
+| `frontier-cs-6` | **`0.5333`** | `0.4133` | 56 / 26 | 86.07% / **95.06%** | 1746.9 s / 1800.2 s | ok / AgentTimeoutError |
+| `frontier-cs-50` | **`0.4189`** | `0.4109` | 54 / 66 | 97.72% / 97.70% | 1256.1 s / 1800.1 s | ok / AgentTimeoutError |
+| `frontier-cs-85` | `0.3000` | `0.3000` | 18 / 18 | 95.69% / 95.11% | 930.6 s / **567.2 s** | ok / ok |
+| `frontier-cs-243` | `0.0000` | **`0.2646`** | 33 / 45 | 95.95% / **97.74%** | 1800.2 s / 1800.2 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-14` | `0.0000` | **`0.1890`** | 10 / 26 | 94.04% / **98.46%** | 1800.2 s / **1130.6 s** | AgentTimeoutError / **ok** |
+| `frontier-cs-183` | **`0.3174`** | `0.1548` | 46 / 72 | 97.19% / **97.92%** | 732.3 s / 1800.2 s | ok / AgentTimeoutError |
+| `frontier-cs-151` | *(verifier TO)* | **`0.0011`** | 75 / 28 | 96.41% / **98.07%** | 1354.4 s / **506.6 s** | VerifierTimeoutError / **ok** |
+| `frontier-cs-11` | `0.0000` | `0.0000` | 19 / 73 | 94.85% / **96.88%** | 1800.4 s / 1800.1 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-113` | `0.0000` | `0.0000` | 38 / 72 | 94.00% / **97.71%** | 1800.4 s / 1800.1 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-145` | `0.0000` | `0.0000` | 73 / 62 | 91.60% / **96.93%** | 1800.2 s / 1800.1 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-158` | *(timeout)* | *(timeout)* | 86 / 42 | 96.45% / 96.15% | 1800.1 s / 1800.1 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-25` | `0.0000` | `0.0000` | 13 / 19 | 91.20% / **97.54%** | 1800.2 s / 1800.2 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-27` | `0.0000` | `0.0000` | 7 / 1 | 95.43% / **98.86%** | 1800.1 s / 1800.1 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-54` | `0.0000` | `0.0000` | 5 / 7 | 94.21% / **97.42%** | 1800.1 s / 1800.2 s | AgentTimeoutError / AgentTimeoutError |
+| `frontier-cs-68` | `0.0000` | `0.0000` | 1 / 9 | 98.74% / 96.09% | 1800.2 s / 1800.1 s | AgentTimeoutError / AgentTimeoutError |
+
+### Detailed Summary Breakdown: Terminal-Bench 2.1 (`87` Tasks, Native OASP v2 `20261210-1925`)
+
+- **Passed (`53/87`, `60.92%`):** `break-filter-js-from-html`, `build-pmars`, `build-pov-ray`, `cancel-async-tasks`, `chess-best-move`, `circuit-fibsqrt`, `cobol-modernization`, `compile-compcert`, `constraints-scheduling`, `count-dataset-tokens`, `custom-memory-heap-crash`, `distribution-search`, `extract-elf`, `feal-differential-cryptanalysis`, `feal-linear-cryptanalysis`, `financial-document-processor`, `fix-code-vulnerability`, `fix-git`, `fix-ocaml-gc`, `git-leak-recovery`, `git-multibranch`, `headless-terminal`, `hf-model-inference`, `kv-store-grpc`, `llm-inference-batching-scheduler`, `log-summary-date-ranges`, `mcmc-sampling-stan`, `merge-diff-arc-agi-task`, `modernize-scientific-stack`, `mteb-retrieve`, `multi-source-data-merger`, `nginx-request-logging`, `openssl-selfsigned-cert`, `overfull-hbox`, `password-recovery`, `polyglot-c-py`, `portfolio-optimization`, `prove-plus-comm`, `pypi-server`, `pytorch-model-cli`, `pytorch-model-recovery`, `query-optimize`, `regex-log`, `reshard-c4-data`, `sam-cell-seg`, `schemelike-metacircular-eval`, `sparql-university`, `sqlite-db-truncate`, `torch-pipeline-parallelism`, `torch-tensor-parallelism`, `vulnerable-secret`, `winning-avg-corewars`, `write-compressor`
+- **Failed (`34/87`, `11` agent timeouts, `0` context-overflow crashes):** `adaptive-rejection-sampler` (AgentTimeoutError), `bn-fit-modify`, `build-cython-ext`, `caffe-cifar-10`, `code-from-image` (AgentTimeoutError), `configure-git-webserver`, `crack-7z-hash`, `db-wal-recovery`, `dna-assembly`, `dna-insert`, `extract-moves-from-video` (AgentTimeoutError), `filter-js-from-html`, `gcode-to-text`, `gpt2-codegolf` (AgentTimeoutError), `install-windows-3.11` (AgentTimeoutError), `large-scale-text-editing`, `largest-eigenval` (AgentTimeoutError), `mailman`, `make-doom-for-mips` (AgentTimeoutError), `make-mips-interpreter` (AgentTimeoutError), `model-extraction-relu-logits`, `mteb-leaderboard`, `path-tracing`, `path-tracing-reverse` (AgentTimeoutError), `polyglot-rust-c` (AgentTimeoutError), `protein-assembly`, `raman-fitting`, `regex-chess`, `rstan-to-pystan`, `sanitize-git-repo`, `sqlite-with-gcov`, `train-fasttext`, `tune-mjcf`, `video-processing`
+
+---
+
+## 2. Native Engine-Level OASP Micro & Concurrency A/B Benchmarks
 
 `dsv41-ascend-serve` implements native engine-level OASP endpoints (`/v1/oasp/{warm,pin,unpin,chat,kv/stats}`): physical HBM KV-block pinning inside `PrefixBlockManager` (capped at 75% HBM with automatic active-OOM yield), zero-decode prefill-only warmup (`1.39 ms` cached fast-path), deep-prefix + sticky-DP routing, and delta continuation preserving DeepSeek-V4.1 interleaved `reasoning_content` across tool turns. Raw JSON artifacts: [octos_ab/](octos_ab/).
 
@@ -135,32 +165,37 @@ Self-contained `taskflow` coding suite ([scripts/bench_octos.py](../../scripts/b
    - ² Stock `octos 2.1.0` strips `reasoning_effort` on custom OpenAI URLs (`!url.contains("api.deepseek.com")`), falling back to `effort=high` (`115.74 s` vs. native OASP `67.59 s`, **`1.71×` faster** out of the box).
    - ³ In the Dec 5 `vLLM-Ascend` OpenAI runs (`--model dsv41`), that same `octos` OpenAI stripping triggered `effort=high` and a `240 s` timeout on `t5_fix_cycles`; on the 7 non-timed-out tasks, per-task speed was equal (`50.8–55.4` OpenAI vs. `50.0–55.4 tok/s` OASP).
 
-### C. Full 87-Task Harbor Terminal-Bench 2.1 A/B (`Matched OpenAI HTTP` vs. `Native OASP WS + HBM Pin`)
+---
 
-Back-to-back full 87 non-QEMU Terminal-Bench 2.1 A/B (`STAMP=20261209-1602`, Harbor 0.24, `octos 2.1.0`, `N=4`, strictly matched `effort=low`, same `hz01 8×910B1` `throughput` DP2/TP4/EP8 server, zero restarts, `0` engine errors, `0` leaked KV blocks after `2,246` pins). Raw per-trial CSVs: [tb21_openai_matched_low_20261209.csv](tb21_openai_matched_low_20261209.csv) · [tb21_native_oasp_low_20261209.csv](tb21_native_oasp_low_20261209.csv).
+## 3. Historical Evolution: TB2.1 (`20261207` → `20261209` → `20261210`) & Pre-Native 3-Stage Baseline
 
-| Metric | Dec 7 Pre-Native OASP (`20261207-0256`) | **Matched OpenAI HTTP** (`custom/grok-4-dsv41`, `20261209-1602`) | **Native OASP WS + HBM Pin** (`oasp/DeepSeek-V4.1-Flash`, `20261209-1602`) | **Native OASP vs. Matched OpenAI** |
+### TB2.1 Progression Across OASP Iterations (`87` Tasks, `N=4`, `EFFORT=low`)
+
+| Metric | Dec 7 Pre-Native OASP (`20261207-0256`) | Matched OpenAI HTTP (`20261209-1602`) | Dec 9 Native OASP v1 (`20261209-1602`) | **Dec 10 Native OASP v2** (`20261210-1925`) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Pass rate (all 87 non-qemu)** | `50/87` (`57.47%`) | `49/87` (`56.32%`) | **`51/87` (`58.62%`)** | **`+2` tasks (`+2.30 pp`)** |
-| **Pass rate (80-task clean paired)**⁴ | — | `47/80` (`58.75%`) | **`51/80` (`63.75%`)** | **`+4` tasks (`+5.00 pp`)** |
-| **Total wall clock (`N=4`)** | `4h 30m 51s` | `4h 19m 57s` | **`3h 23m 53s`** | **`1.275×` faster (`-56m 04s`)** |
-| **Median trial / agent time (all 87)** | `433.1 s` / `357.8 s` | `380.5 s` / `335.7 s` | **`220.1 s` / `181.0 s`** | **`1.73×` / `1.85×` faster** |
-| **Median / sum agent time (80-clean)**⁴ | — | `270.0 s` / `41,060 s` | **`165.3 s` / `34,364 s`** | **`1.63×` / `1.20×` faster** |
-| **Total LLM calls (all / 80-clean)** | `2,126` / — | `2,321` / `1,906` | **`1,835` / `1,582`** | **`-20.9%` / `-17.0%`** |
-| **Total output tokens (all / 80-clean)** | `2.66M` / — | `3.31M` / `2.47M` | **`2.04M` / `1.70M`** | **`-38.3%` / `-31.0%`** |
-| **Decode tok/s (med, `out≥500, uncached<2K`)** | `92.2 tok/s` | `100.3 tok/s` | **`107.4 tok/s`** | **`+7.1%` (`+16.5%` vs Dec 7)** |
-| **Per-trial cache hit (median)** | `89.98%` | `93.77%` | **`94.44%`** | **`+0.67 pp`** |
-| **Token-weighted cache hit (overall)** | `82.76%` | **`90.06%`** | `80.45%`⁵ | `-9.61 pp`⁵ |
-| **Interleaved `reasoning_content` kept?** (`med Δprompt / prev_out`) | No (`0.19`) | No (`0.18`) | **Yes (`1.03`)** | Native DeepSeek-V4.1 continuity |
-| **Harbor timeouts (all / 80-clean)** | `15` / — | `17` / `12` | **`9` / `8`**⁶ | **`-47%` / `-33%`** |
-| **Infra / setup errors** | `0` | `1` (`bn-fit-modify` apt-get) | **`0`** | Clean (`0` engine errors/leaks) |
+| **Pass rate (all 87 non-qemu)** | `50/87` (`57.47%`) | `49/87` (`56.32%`) | `51/87` (`58.62%`) | **`53/87` (`60.92%`)** |
+| **Total wall clock (`N=4`)** | `4h 30m 51s` | `4h 19m 58s` | `3h 23m 53s`⁴ | **`3h 39m 42s`** (`1.18×` vs OA) |
+| **Median trial / agent time** | `433.1 s` / `357.8 s` | `380.5 s` / `335.7 s` | `220.1 s` / `181.0 s`⁴ | **`367.9 s` / `326.6 s`** (`541.0 s` avg) |
+| **Total LLM calls** | `2,126` | `2,321` | `1,835`⁴ | **`2,061`** (`-11.2%` vs OA) |
+| **Total output tokens** | `2.66M` | `3.31M` | `2.04M`⁴ | **`2.12M`** (`-36.0%` vs OA) |
+| **Weighted / median cache hit** | `82.76%` / `89.98%` | `90.06%` / `93.77%` | `80.45%`⁵ / `94.44%` | **`83.70%` / `93.43%`** |
+| **Context-overflow crashes** | `0` | `0` | `6`⁴ | **`0`** |
+| **Harbor agent timeouts** | `15` | `17` | `9`⁴ | **`11`** (`-35%` vs OA) |
+| **Infra / setup errors** | `0` | `1` (`bn-fit-modify` apt-get) | `0` | **`0`** |
 
-**Transparent Engineering Audit of the 87-Task TB2.1 A/B:**
-- **Interleaved `reasoning_content` + HBM pinning drive the core win:** On the `80`-task clean paired subset⁴ (`42` both-pass tasks: Native OASP median `92.9 s` vs. OpenAI `129.0 s`, `1.06×` paired median / `1.05×` geo-mean), preserving DeepSeek-V4.1's `reasoning_content` across tool turns inside `OaspEngineCtxStore` (`Δprompt / prev_out = 1.03` vs. `0.18` on OpenAI) eliminated redundant re-derivation after tool calls: **`+5.00 pp` pass rate (`51/80` vs. `47/80`)**, **`-17.0%` fewer calls**, **`-31.0%` fewer output tokens**, **`1.63×` faster median agent runtime**, and **`+7.1%` faster decode (`107.4` vs. `100.3 tok/s`)**. Both arms verified matched `effort=low` (median assistant reasoning `532` vs. `617` chars; `fix-git` turn-1 output `114` vs. `114` tokens; `42` both-pass output tokens within `6.8%`).
-- **Two engine bugs surfaced by this run (both fixed immediately afterward):**
-  - ⁵ **`preferred_dp` same-DP collision trap (cost `-9.6 pp` OASP cache hit):** When two `60K+` contexts collided on the same DP and evicted each other down to the shared `8,448`-token system prompt, `hits[0] == hits[1] == 8448` still satisfied `hits[pref] + 512 >= max_hit`, trapping both on one DP in an eviction ping-pong while the other DP sat idle. **Fixed** in `scheduler.rs` (`select_target_dp`) to require exclusive prefix residency (`hits[pref] >= min_hit + 512`) or ample free KV headroom before staying sticky.
-  - ⁶ **`>79,744` `reasoning_content` overflow & non-standard error code (cost ~2 passable tasks & ~29.6 min of raw wall clock):** Retaining all historical `reasoning_content` pushed `6` long trials past `max_model_len=79,744` (`count-dataset-tokens`, `install-windows-3.11`, `make-mips-interpreter`, `path-tracing`, `path-tracing-reverse`, `schemelike-metacircular-eval`) while `octos`'s client-side estimator underestimated prompt length. Returning `400 "Invalid prompt length"` without `"code": "context_length_exceeded"` caused `octos` to exit early (`exit=1`) instead of compacting — costing OASP `2` passable tasks (`count-dataset-tokens` and `schemelike-metacircular-eval`, both passed by OpenAI) while shaving `~29.6 min` off raw wall time (the remaining `~26.5 min` / `1.20×` 80-clean agent-sum speedup is genuine). **Fixed** in `server.rs` (auto-pruning oldest turns' `reasoning_content` near `max_model_len` + returning standard `"code": "context_length_exceeded"`) and `OminiX-API` (`ascend_cluster.rs` forwarding structured `code` in `task.failed`).
-- ⁴ Clean 80-task subset excludes `bn-fit-modify` (OpenAI container `apt-get` failure) and the `6` OASP `>79,744`-token overflow trials listed in ⁶.
+- ⁴ In `20261209-1602` Native OASP v1, retaining unbounded historical `reasoning_content` pushed `6` long trials past `max_model_len=79,744`, exiting early (`~29.6 min` shaved off wall time and costing `2` passable tasks). Fixed across `OminiX-ds4f-ascend`, `OminiX-API`, `oasp-sdk-rs`, and `octos` (PR `#4174`): Native OASP v2 (`20261210-1925`) ran with **`0` overflow crashes** and recovered both passable tasks (`51/87 → 53/87`).
+- ⁵ In `20261209-1602`, same-DP collisions on shared `8,448`-token prefixes caused eviction ping-pong (`80.45%` weighted hit). Fixed via fits-first DP routing in `scheduler.rs` (`select_target_dp`), lifting weighted hit to `83.70%` on TB2.1 and `97.69%` / `97.14%` on Algo20 / FCS20.
+
+### Dec 7 Pre-Native OASP 3-Stage Baseline (`20261207-0256`, `15h 15m 12s`)
+
+| Stage | Suite | Trials | Concurrency | Wall Runtime | Headline Score | LLM Calls | Input Tokens | Cached % | Output Tokens | Median Task | Timeouts | Backend Errors |
+| :--- | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1/3** | **Terminal-Bench 2.1** | 87 / 87 | `N=4` | `4h 30m 51s` | `50/87` (`57.47%`), mean `0.575` | 2,126 | 46,895,410 | 82.8% | 2,655,684 | 357.8 s | 15 | **0** |
+| **2/3** | **AlgoTune `algo20`** | 20 / 20 | `N=1` | `6h 26m 24s` | Mean `2.658×` (`11/20` `>=1×`, clipped HMean `1.229×`, GMean `1.551×`, max `21.57×`) | 974 | 31,940,126 | 97.8% | 1,079,929 | 524.9 s | 1 | **0** |
+| **3/3** | **Frontier-CS `fcs20`** | 20 / 20 | `N=2` | `4h 17m 42s` | Mean `0.2333` (`23.33/100`), `11/20` non-zero (max `0.603`) | 593 | 13,810,314 | 89.0% | 2,326,074 | 1742.0 s | 10 | **0** |
+| **Total** | **3-Stage Baseline** | **127 / 127** | — | **`15h 15m 12s`** | All 127 trials scored cleanly (`98.97%` APC, `3.423 tok/step` DSpark) | **3,693** | **92,645,850** | **88.9%** | **6,061,687** | — | 26 | **0** |
+
+---
 
 ## Reproduction
 
