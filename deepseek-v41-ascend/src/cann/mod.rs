@@ -199,6 +199,8 @@ pub struct CustomAivKernels {
     pub fn_kv_norm_rope_scatter: AclrtFuncHandle,
     pub fn_mhc_collapse_norm: AclrtFuncHandle,
     pub fn_mhc_post_collapse_norm: AclrtFuncHandle,
+    pub fn_router_pack_ep8_bf16_384: AclrtFuncHandle,
+    pub fn_unpack_mask_bf16_384: AclrtFuncHandle,
 }
 
 impl CustomAivKernels {
@@ -253,6 +255,8 @@ impl CustomAivKernels {
             fn_kv_norm_rope_scatter: get_fn("dsv41_fused_kv_norm_rope_scatter")?,
             fn_mhc_collapse_norm: get_fn("dsv41_fused_mhc_collapse_norm")?,
             fn_mhc_post_collapse_norm: get_fn("dsv41_fused_mhc_post_collapse_norm")?,
+            fn_router_pack_ep8_bf16_384: get_fn("dsv41_fused_router_pack_ep8_bf16_384")?,
+            fn_unpack_mask_bf16_384: get_fn("dsv41_fused_unpack_mask_bf16_384")?,
         })
     }
 }
@@ -316,8 +320,9 @@ impl DeviceCtx {
                 "aclrtMalloc(workspace)",
             )?;
         }
-        // 128 MiB aux workspace supports full concurrent Attention + W4A8 MoE on `aux_stream` during TBO!
-        let aux_ws_bytes = 128 * 1024 * 1024;
+        // Match main workspace up to 512 MiB (min 128 MiB) so aux_stream (TBO MB1 W4A16/W4A8 + shared experts)
+        // never reallocates after KvCachePool sizing or invalidates captured AclGraphs!
+        let aux_ws_bytes = workspace_bytes.clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
         let mut aux_ws: *mut c_void = ptr::null_mut();
         check_acl(
             unsafe { aclrtMalloc(&mut aux_ws, aux_ws_bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
@@ -1829,6 +1834,72 @@ pub mod ops {
         check_aclnn(
             unsafe { aclnnGroupedMatmulSwigluQuantWeightNzV2(ws, len, exec, ctx.stream) },
             "aclnnGroupedMatmulSwigluQuantWeightNzV2",
+        )
+    }
+
+    /// Group-32/128 W4A16 ND GroupedMatmul via `aclnnGroupedMatmulV5`.
+    /// `w_packed_i32`: `ACL_INT32` `[E, K, N/8]` (8× signed INT4 packed LSB-first).
+    /// `antiquant_scale_bf16`: `[E, K/G, N]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_matmul_w4a16_v5(
+        ctx: &mut DeviceCtx,
+        x_bf16: &Tensor,
+        w_packed_i32: &Tensor,
+        antiquant_scale_bf16: &Tensor,
+        group_list_i64: &Tensor,
+        group_list_type: i64,
+        out_bf16: &mut Tensor,
+    ) -> Result<()> {
+        let lx = AclTensorListGuard::from_owned(vec![x_bf16.to_acl()?])?;
+        let lw = AclTensorListGuard::from_owned(vec![w_packed_i32.to_acl()?])?;
+        let laqs = AclTensorListGuard::from_owned(vec![antiquant_scale_bf16.to_acl()?])?;
+        let lo = AclTensorListGuard::from_owned(vec![out_bf16.to_acl()?])?;
+        let gl = group_list_i64.to_acl()?;
+        let empty1 = AclTensorListGuard::empty()?;
+        let empty2 = AclTensorListGuard::empty()?;
+        let empty3 = AclTensorListGuard::empty()?;
+        let empty4 = AclTensorListGuard::empty()?;
+        let empty5 = AclTensorListGuard::empty()?;
+        let empty6 = AclTensorListGuard::empty()?;
+        let empty7 = AclTensorListGuard::empty()?;
+        let empty8 = AclTensorListGuard::empty()?;
+        let empty9 = AclTensorListGuard::empty()?;
+        let empty10 = AclTensorListGuard::empty()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnGroupedMatmulV5GetWorkspaceSize(
+                    lx.0,
+                    lw.0,
+                    empty1.0,
+                    empty2.0,
+                    empty3.0,
+                    laqs.0,
+                    empty4.0,
+                    empty5.0,
+                    gl.0,
+                    empty6.0,
+                    empty7.0,
+                    empty8.0,
+                    2, // split_item = 2 (single output tensor)
+                    0, // group_type = 0 (M-axis grouped)
+                    group_list_type,
+                    0, // act_type = 0
+                    ptr::null_mut(),
+                    lo.0,
+                    empty9.0,
+                    empty10.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnGroupedMatmulV5GetWorkspaceSize(w4a16)",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnGroupedMatmulV5(ws, len, exec, ctx.stream) },
+            "aclnnGroupedMatmulV5(w4a16)",
         )
     }
 
@@ -4110,6 +4181,106 @@ pub mod ops {
                 )
             },
             "aclrtLaunchKernelWithHostArgs(dsv41_fused_unpack_mask_bf16)",
+        )
+    }
+
+    /// Custom Ascend C fused router (E=384, K=6) + 64B-aligned pack for W4A16 BF16 EP8 AllGather (`[T, 10304] I8`).
+    pub fn dsv41_fused_router_pack_ep8_bf16_384(
+        ctx: &DeviceCtx,
+        logits_bf16: &Tensor,   // [T, 384] BF16
+        gate_bias_f32: &Tensor, // [384] F32
+        x_bf16: &Tensor,        // [T, 5120] BF16
+        pack_out: &mut Tensor,  // [T, 10304] I8
+        scale: f32,
+    ) -> Result<()> {
+        let t = logits_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            logits: *mut c_void,
+            bias: *mut c_void,
+            x: *mut c_void,
+            out: *mut c_void,
+            t: i64,
+            scale_bits: u64,
+        }
+        let mut args = Args {
+            logits: logits_bf16.buf.ptr,
+            bias: gate_bias_f32.buf.ptr,
+            x: x_bf16.buf.ptr,
+            out: pack_out.buf.ptr,
+            t,
+            scale_bits: scale.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_router_pack_ep8_bf16_384,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_router_pack_ep8_bf16_384)",
+        )
+    }
+
+    /// Custom Ascend C fused unpack + local-expert mask for W4A16 BF16 EP8 MoE (E=384, K=6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_unpack_mask_bf16_384(
+        ctx: &DeviceCtx,
+        pack_ep: &Tensor,           // [T_ep, 10304] I8
+        x_bf16_ep: &mut Tensor,     // [T_ep, 5120] BF16
+        topk_ids_ep: &mut Tensor,   // [T_ep, 6] I32
+        masked_w_bf16: &mut Tensor, // [T_ep, 6] BF16
+        first_exp: i32,
+        last_exp: i32,
+    ) -> Result<()> {
+        let t_ep = pack_ep.shape[0];
+        if t_ep <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            pack: *mut c_void,
+            x: *mut c_void,
+            ids: *mut c_void,
+            mw: *mut c_void,
+            t_ep: i64,
+            first_exp: i64,
+            last_exp: i64,
+        }
+        let mut args = Args {
+            pack: pack_ep.buf.ptr,
+            x: x_bf16_ep.buf.ptr,
+            ids: topk_ids_ep.buf.ptr,
+            mw: masked_w_bf16.buf.ptr,
+            t_ep,
+            first_exp: first_exp as i64,
+            last_exp: last_exp as i64,
+        };
+        let blocks = (t_ep as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_unpack_mask_bf16_384,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_unpack_mask_bf16_384)",
         )
     }
 

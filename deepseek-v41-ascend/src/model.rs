@@ -9,7 +9,7 @@ use crate::engram::{EngramHasher, EngramTables, ENGRAM_OUT_DIM, ENGRAM_ROWS_PER_
 use crate::kv_cache::{c2_source_slot, kv_source_slot, KvCachePool, KV_BLOCK_SIZE};
 use crate::rope::RopeTables;
 use crate::safetensors::SafeTensorsStore;
-use crate::weights::{load_rank_weights, LayerWeights, RankWeights};
+use crate::weights::{load_rank_weights, LayerWeights, RankWeights, RoutedExpertsWeights};
 use anyhow::{Context, Result};
 use half::bf16;
 use rayon::prelude::*;
@@ -590,7 +590,9 @@ impl DeepSeekV41Engine {
                         let (free_b, _) = ctx.mem_info()?;
                         let (rec_swa, rec_long) = KvCachePool::recommend_blocks(
                             free_b,
-                            if load_mtp { 3840 * 1024 * 1024 } else { 2816 * 1024 * 1024 },
+                            // Both 512 MiB workspaces + 1.5 GiB arena + 512 MiB graph_arena are already allocated;
+                            // 40 pre-captured AclGraphs need ~460 MiB total, leaving >1.5 GiB free headroom at 2.0 GiB reserve!
+                            if load_mtp { 2048 * 1024 * 1024 } else { 1536 * 1024 * 1024 },
                             load_mtp,
                         );
                         let n_blocks = max_kv_blocks_override.unwrap_or((rec_swa.min(rec_long) / 16) * 16);
@@ -1725,7 +1727,7 @@ fn run_engram_layer_inner(
 
     let mut kv_all = ctx.arena_alloc(&[t, (hc + 1) * d], DType::BF16)?;
     let mut hidden_f32 = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-    let orig_f32_opt = if weights.quarot_uniform {
+    let orig_f32_opt = if weights.quarot_uniform && !weights.quarot_is_identity {
         Some(ctx.arena_alloc(&[t, hc, d], DType::F32)?)
     } else {
         None
@@ -2166,7 +2168,6 @@ where
     let t_ep = t_local * 8;
     let h = 5120i64;
     let k = 6i64;
-    let pack_bytes = 5184i64; // 64B-aligned: 5120 (x_i8) + 4 (x_sc) + 24 (topk_ids) + 24 (norm_w) + 12 pad
     let num_pairs = t_ep * k;
     let first_exp = (rank * 48) as i64;
     let last_exp = ((rank + 1) * 48) as i64;
@@ -2197,110 +2198,198 @@ where
             &mut shared_out_sp,
         )?;
         // Run independent FFN `mhc_pre_sinkhorn_v2` right after `shared_experts` on `aux_stream`,
-        // 100% overlapped with Routed W4A8 MoE + EP8 ReduceScatter on `main_stream`!
+        // 100% overlapped with Routed MoE + EP8 ReduceScatter on `main_stream`!
         aux_tail(ac)
     })?;
 
-    // 2. Gate projection + Custom Ascend C Fused Router + 64B-aligned EP8 Pack (replaces 11 ops with 1!)
+    // 2. Gate projection + Custom Ascend C Fused Router + EP8 Pack -> AllGather -> Unpack+Mask -> Local Routing -> GMM1/2 -> Unpermute
     let mut logits_bf16 = ctx.arena_alloc(&[t_local, 384], DType::BF16)?;
     ops::matmul(ctx, x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
 
-    let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
-    ops::dsv41_fused_router_pack_ep8_i8(
-        ctx,
-        &logits_bf16,
-        &layer.gate_bias,
-        x_i8_sp,
-        x_sc_sp,
-        &mut pack_sp,
-        routed_scaling_factor,
-    )?;
-
-    // 3. Single EP8 AllGather(I8) carrying activations + scales + top-6 ids + normalized weights
-    let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
-    ep_comm.all_gather(
-        pack_sp.buf.ptr,
-        pack_ep.buf.ptr,
-        (t_local * pack_bytes) as u64,
-        DType::I8,
-        ctx.stream,
-    )?;
-
-    // 4. Custom Ascend C Fused Unpack + Local-Expert `[first_exp, last_exp)` Weight Mask -> BF16 (replaces 10 ops with 1!)
-    let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
-    let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
-    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-    let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-    ops::dsv41_fused_unpack_mask_i8(
-        ctx,
-        &pack_ep,
-        &mut x_i8_ep,
-        &mut x_sc_ep,
-        &mut topk_ids_ep,
-        &mut masked_w_bf16,
-        first_exp as i32,
-        last_exp as i32,
-    )?;
-
-    // 5. On-device local routing (`I8 -> I8`, `quant_mode = -1`, `expert_tokens` = I64 counts)
-    let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
-    let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
-    let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
-    let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::moe_init_routing_v3(
-        ctx,
-        &x_i8_ep,
-        &topk_ids_ep,
-        Some(&x_sc_ep),
-        num_pairs,
-        384,
-        1,
-        -1,
-        [first_exp, last_exp],
-        &mut expanded_x_i8,
-        &mut expanded_row_idx,
-        &mut expert_tokens,
-        Some(&mut expanded_scale),
-    )?;
-
-    // 6. Local 48-expert Fused W4A8 NZ GMM1+SwiGLU+Quant (`aclnnGroupedMatmulSwigluQuantWeightNzV2`) -> W4A8 NZ GMM2!
-    let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
-    let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::grouped_matmul_swiglu_quant_w4a8_nz(
-        ctx,
-        &expanded_x_i8,
-        &layer.routed_experts.w13_nz,
-        &layer.routed_experts.w13_scale_i64,
-        &layer.routed_experts.w13_scale_bias,
-        &expanded_scale,
-        &expert_tokens,
-        1,
-        &mut mid_i8,
-        &mut mid_sc,
-    )?;
-
-    let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-    ops::grouped_matmul_w4a8_nz(
-        ctx,
-        &mid_i8,
-        &layer.routed_experts.w2_nz,
-        &layer.routed_experts.w2_scale_i64,
-        &layer.routed_experts.w2_scale_bias,
-        &mid_sc,
-        &expert_tokens,
-        1,
-        &mut gmm2_out,
-    )?;
-
-    // 7. Local unpermute with masked weights -> EP8 ReduceScatter(BF16) -> join `aux_stream` -> += shared_out_sp!
     let mut routed_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
-    ops::moe_token_unpermute(
-        ctx,
-        &gmm2_out,
-        &expanded_row_idx,
-        Some(&masked_w_bf16),
-        &mut routed_ep,
-    )?;
+    match &layer.routed_experts {
+        RoutedExpertsWeights::W4A8(w4a8) => {
+            let pack_bytes = 5184i64; // 64B-aligned: 5120 (x_i8) + 4 (x_sc) + 24 (topk_ids) + 24 (norm_w) + 12 pad
+            let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
+            ops::dsv41_fused_router_pack_ep8_i8(
+                ctx,
+                &logits_bf16,
+                &layer.gate_bias,
+                x_i8_sp,
+                x_sc_sp,
+                &mut pack_sp,
+                routed_scaling_factor,
+            )?;
+
+            let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
+            ep_comm.all_gather(
+                pack_sp.buf.ptr,
+                pack_ep.buf.ptr,
+                (t_local * pack_bytes) as u64,
+                DType::I8,
+                ctx.stream,
+            )?;
+
+            let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
+            let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_i8(
+                ctx,
+                &pack_ep,
+                &mut x_i8_ep,
+                &mut x_sc_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
+
+            let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
+            let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_i8_ep,
+                &topk_ids_ep,
+                Some(&x_sc_ep),
+                num_pairs,
+                384,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_i8,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale),
+            )?;
+
+            let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
+            let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::grouped_matmul_swiglu_quant_w4a8_nz(
+                ctx,
+                &expanded_x_i8,
+                &w4a8.w13_nz,
+                &w4a8.w13_scale_i64,
+                &w4a8.w13_scale_bias,
+                &expanded_scale,
+                &expert_tokens,
+                1,
+                &mut mid_i8,
+                &mut mid_sc,
+            )?;
+
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a8_nz(
+                ctx,
+                &mid_i8,
+                &w4a8.w2_nz,
+                &w4a8.w2_scale_i64,
+                &w4a8.w2_scale_bias,
+                &mid_sc,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
+
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                &mut routed_ep,
+            )?;
+        }
+        RoutedExpertsWeights::W4A16Group32(w4a16) => {
+            let pack_bytes = 10304i64; // 64B-aligned: 10240 (x_bf16) + 24 (topk_ids) + 24 (norm_w) + 16 pad
+            let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
+            ops::dsv41_fused_router_pack_ep8_bf16_384(
+                ctx,
+                &logits_bf16,
+                &layer.gate_bias,
+                x_norm_sp,
+                &mut pack_sp,
+                routed_scaling_factor,
+            )?;
+
+            let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
+            ep_comm.all_gather(
+                pack_sp.buf.ptr,
+                pack_ep.buf.ptr,
+                (t_local * pack_bytes) as u64,
+                DType::I8,
+                ctx.stream,
+            )?;
+
+            let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_bf16_384(
+                ctx,
+                &pack_ep,
+                &mut x_bf16_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
+
+            let mut expanded_x_bf16 = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
+            let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_bf16_ep,
+                &topk_ids_ep,
+                None,
+                num_pairs,
+                384,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_bf16,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale_dummy),
+            )?;
+
+            let mut gmm1_out = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &expanded_x_bf16,
+                &w4a16.w13_packed,
+                &w4a16.w13_scale,
+                &expert_tokens,
+                1,
+                &mut gmm1_out,
+            )?;
+
+            let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
+            ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &sw_out,
+                &w4a16.w2_packed,
+                &w4a16.w2_scale,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
+
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                &mut routed_ep,
+            )?;
+        }
+    }
+
     ep_comm.reduce_scatter_sum(
         routed_ep.buf.ptr,
         ffn_out_sp.buf.ptr,
@@ -2469,37 +2558,66 @@ fn run_moe_ep8_alltoallv(
             &mut recv_sorted_idx,
         )?;
 
-        let mut sorted_i8 = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::I8)?;
-        let mut sorted_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
-        ops::dynamic_quant(ctx, &sorted_recv, &mut sorted_i8, &mut sorted_sc)?;
-
-        let mut mid_i8 = ctx.arena_alloc(&[m_recv as i64, 2304], DType::I8)?;
-        let mut mid_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
-        ops::grouped_matmul_swiglu_quant_w4a8_nz(
-            ctx,
-            &sorted_i8,
-            &layer.routed_experts.w13_nz,
-            &layer.routed_experts.w13_scale_i64,
-            &layer.routed_experts.w13_scale_bias,
-            &sorted_sc,
-            &group_list_dev,
-            1,
-            &mut mid_i8,
-            &mut mid_sc,
-        )?;
-
         let mut gmm2_out = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::BF16)?;
-        ops::grouped_matmul_w4a8_nz(
-            ctx,
-            &mid_i8,
-            &layer.routed_experts.w2_nz,
-            &layer.routed_experts.w2_scale_i64,
-            &layer.routed_experts.w2_scale_bias,
-            &mid_sc,
-            &group_list_dev,
-            1,
-            &mut gmm2_out,
-        )?;
+        match &layer.routed_experts {
+            RoutedExpertsWeights::W4A8(w4a8) => {
+                let mut sorted_i8 = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::I8)?;
+                let mut sorted_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
+                ops::dynamic_quant(ctx, &sorted_recv, &mut sorted_i8, &mut sorted_sc)?;
+
+                let mut mid_i8 = ctx.arena_alloc(&[m_recv as i64, 2304], DType::I8)?;
+                let mut mid_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
+                ops::grouped_matmul_swiglu_quant_w4a8_nz(
+                    ctx,
+                    &sorted_i8,
+                    &w4a8.w13_nz,
+                    &w4a8.w13_scale_i64,
+                    &w4a8.w13_scale_bias,
+                    &sorted_sc,
+                    &group_list_dev,
+                    1,
+                    &mut mid_i8,
+                    &mut mid_sc,
+                )?;
+
+                ops::grouped_matmul_w4a8_nz(
+                    ctx,
+                    &mid_i8,
+                    &w4a8.w2_nz,
+                    &w4a8.w2_scale_i64,
+                    &w4a8.w2_scale_bias,
+                    &mid_sc,
+                    &group_list_dev,
+                    1,
+                    &mut gmm2_out,
+                )?;
+            }
+            RoutedExpertsWeights::W4A16Group32(w4a16) => {
+                let mut gmm1_out = ctx.arena_alloc(&[m_recv as i64, 4608], DType::BF16)?;
+                ops::grouped_matmul_w4a16_v5(
+                    ctx,
+                    &sorted_recv,
+                    &w4a16.w13_packed,
+                    &w4a16.w13_scale,
+                    &group_list_dev,
+                    1,
+                    &mut gmm1_out,
+                )?;
+
+                let mut sw_out = ctx.arena_alloc(&[m_recv as i64, 2304], DType::BF16)?;
+                ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+
+                ops::grouped_matmul_w4a16_v5(
+                    ctx,
+                    &sw_out,
+                    &w4a16.w2_packed,
+                    &w4a16.w2_scale,
+                    &group_list_dev,
+                    1,
+                    &mut gmm2_out,
+                )?;
+            }
+        }
         ops::moe_token_unpermute(ctx, &gmm2_out, &recv_sorted_idx, None, &mut send_back_buf)?;
     }
 
@@ -4015,15 +4133,26 @@ fn tbo_mb_pre_moe(
     // Gate projection + Fused Router + 64B-aligned EP8 Pack
     let mut logits_bf16 = ctx.arena_alloc(&[tl_h, 384], DType::BF16)?;
     ops::matmul(ctx, &st.x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
-    ops::dsv41_fused_router_pack_ep8_i8(
-        ctx,
-        &logits_bf16,
-        &layer.gate_bias,
-        &st.x_i8_sp,
-        &st.x_sc_sp,
-        pack_sp,
-        tc.routed_scaling_factor as f32,
-    )
+    if layer.routed_experts.is_w4a16() {
+        ops::dsv41_fused_router_pack_ep8_bf16_384(
+            ctx,
+            &logits_bf16,
+            &layer.gate_bias,
+            &st.x_norm_sp,
+            pack_sp,
+            tc.routed_scaling_factor as f32,
+        )
+    } else {
+        ops::dsv41_fused_router_pack_ep8_i8(
+            ctx,
+            &logits_bf16,
+            &layer.gate_bias,
+            &st.x_i8_sp,
+            &st.x_sc_sp,
+            pack_sp,
+            tc.routed_scaling_factor as f32,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4043,78 +4172,148 @@ fn tbo_mb_moe_compute(
     let first_exp = (rank * 48) as i64;
     let last_exp = ((rank + 1) * 48) as i64;
 
-    // 1. Unpack + Local-Expert Weight Mask
-    let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
-    let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
-    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-    let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-    ops::dsv41_fused_unpack_mask_i8(
-        ctx,
-        pack_ep,
-        &mut x_i8_ep,
-        &mut x_sc_ep,
-        &mut topk_ids_ep,
-        &mut masked_w_bf16,
-        first_exp as i32,
-        last_exp as i32,
-    )?;
+    // 1-2. Unpack + Local-Expert Mask + Local Routing + 48-expert GMM1/2 + Unpermute
+    match &layer.routed_experts {
+        RoutedExpertsWeights::W4A8(w4a8) => {
+            let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
+            let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_i8(
+                ctx,
+                pack_ep,
+                &mut x_i8_ep,
+                &mut x_sc_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
 
-    // 2. Local routing + 48-expert W4A8 NZ GMM1+SwiGLU+Quant -> W4A8 NZ GMM2 -> Unpermute
-    let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
-    let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
-    let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
-    let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::moe_init_routing_v3(
-        ctx,
-        &x_i8_ep,
-        &topk_ids_ep,
-        Some(&x_sc_ep),
-        num_pairs,
-        384,
-        1,
-        -1,
-        [first_exp, last_exp],
-        &mut expanded_x_i8,
-        &mut expanded_row_idx,
-        &mut expert_tokens,
-        Some(&mut expanded_scale),
-    )?;
+            let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
+            let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_i8_ep,
+                &topk_ids_ep,
+                Some(&x_sc_ep),
+                num_pairs,
+                384,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_i8,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale),
+            )?;
 
-    let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
-    let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::grouped_matmul_swiglu_quant_w4a8_nz(
-        ctx,
-        &expanded_x_i8,
-        &layer.routed_experts.w13_nz,
-        &layer.routed_experts.w13_scale_i64,
-        &layer.routed_experts.w13_scale_bias,
-        &expanded_scale,
-        &expert_tokens,
-        1,
-        &mut mid_i8,
-        &mut mid_sc,
-    )?;
+            let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
+            let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::grouped_matmul_swiglu_quant_w4a8_nz(
+                ctx,
+                &expanded_x_i8,
+                &w4a8.w13_nz,
+                &w4a8.w13_scale_i64,
+                &w4a8.w13_scale_bias,
+                &expanded_scale,
+                &expert_tokens,
+                1,
+                &mut mid_i8,
+                &mut mid_sc,
+            )?;
 
-    let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-    ops::grouped_matmul_w4a8_nz(
-        ctx,
-        &mid_i8,
-        &layer.routed_experts.w2_nz,
-        &layer.routed_experts.w2_scale_i64,
-        &layer.routed_experts.w2_scale_bias,
-        &mid_sc,
-        &expert_tokens,
-        1,
-        &mut gmm2_out,
-    )?;
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a8_nz(
+                ctx,
+                &mid_i8,
+                &w4a8.w2_nz,
+                &w4a8.w2_scale_i64,
+                &w4a8.w2_scale_bias,
+                &mid_sc,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
 
-    ops::moe_token_unpermute(
-        ctx,
-        &gmm2_out,
-        &expanded_row_idx,
-        Some(&masked_w_bf16),
-        routed_ep,
-    )?;
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                routed_ep,
+            )?;
+        }
+        RoutedExpertsWeights::W4A16Group32(w4a16) => {
+            let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_bf16_384(
+                ctx,
+                pack_ep,
+                &mut x_bf16_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
+
+            let mut expanded_x_bf16 = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
+            let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_bf16_ep,
+                &topk_ids_ep,
+                None,
+                num_pairs,
+                384,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_bf16,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale_dummy),
+            )?;
+
+            let mut gmm1_out = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &expanded_x_bf16,
+                &w4a16.w13_packed,
+                &w4a16.w13_scale,
+                &expert_tokens,
+                1,
+                &mut gmm1_out,
+            )?;
+
+            let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
+            ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &sw_out,
+                &w4a16.w2_packed,
+                &w4a16.w2_scale,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
+
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                routed_ep,
+            )?;
+        }
+    }
 
     // 3. Inline W8A8 shared experts on this microbatch's stream (overlaps with peer microbatch's HCCL!)
     let mut sh_gu = ctx.arena_alloc(&[tl_h, 4608], DType::BF16)?;
@@ -4250,7 +4449,7 @@ fn run_decode_graph_body_tbo(
     let bc_h = (gbuf.t_cap / 2) as i64;
     let tl_h = (gbuf.t_local_ep / 2) as i64;
     let h = cfg.text_config.hidden_size as i64;
-    let pack_bytes = 5184i64;
+    let pack_bytes = if weights.layers[0].routed_experts.is_w4a16() { 10304i64 } else { 5184i64 };
     let t_ep_h = tl_h * 8;
 
     let mut mb0_v = TboMbViews::from_gbuf(gbuf, 0);

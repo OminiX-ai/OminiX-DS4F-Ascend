@@ -449,6 +449,38 @@ extern "C" {
         stream: AclrtStream,
     ) -> AclnnStatus;
 
+    // Grouped Matmul V5 (Group-32/128 W4A16 ND for native 1214 MXFP4 -> INT4 experts)
+    pub fn aclnnGroupedMatmulV5GetWorkspaceSize(
+        x: *const AclTensorList,
+        weight: *const AclTensorList,
+        bias_opt: *const AclTensorList,
+        scale_opt: *const AclTensorList,
+        offset_opt: *const AclTensorList,
+        antiquant_scale_opt: *const AclTensorList,
+        antiquant_offset_opt: *const AclTensorList,
+        per_token_scale_opt: *const AclTensorList,
+        group_list_opt: *const AclTensor,
+        act_input_opt: *const AclTensorList,
+        act_quant_scale_opt: *const AclTensorList,
+        act_quant_offset_opt: *const AclTensorList,
+        split_item: i64,
+        group_type: i64,
+        group_list_type: i64,
+        act_type: i64,
+        tuning_config_opt: *mut AclIntArray,
+        out: *mut AclTensorList,
+        act_feature_out_opt: *mut AclTensorList,
+        dyn_quant_scale_out_opt: *mut AclTensorList,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnGroupedMatmulV5(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
     pub fn aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(
         x: *const AclTensor,
         weight: *const AclTensorList,
