@@ -1,10 +1,121 @@
 # DeepSeek-V4.1-Flash on 8× Ascend 910B1 — Full 3-Stage Coding Agent Benchmark Reference
 
-Complete, reproducible reference results for **OminiX DS4F Ascend v6** (Pure-Rust CANN 9.3, zero Python, 100% byte-identical `HCCL_DETERMINISTIC=true`, `throughput` DP2/TP4/EP8 + DSpark MTP `K=5/4/3`) serving **DeepSeek-V4.1-Flash-1017-w4a8** behind **OminiX-API** (OpenAI HTTP `/v1/chat/completions` & Native OASP `/v1/oasp/ws` + HBM KV pinning) on an 8× Huawei Ascend 910B1 Atlas 800T A2 server.
+Complete, reproducible reference results for **OminiX DS4F Ascend v6** (Pure-Rust CANN 9.3, zero Python, 100% byte-identical `HCCL_DETERMINISTIC=true`, `throughput` DP2/TP4/EP8 + DSpark MTP `K=5/4/3`) serving both **DeepSeek-V4.1-Flash-1214** (official upstream `FP8_E4M3` + `MXFP4` + `F8_E8M0` weights loaded directly via on-the-fly Group-32 W4A16 ND repacking, `max_model_len=110,464`, zero `msmodelslim`) and **DeepSeek-V4.1-Flash-1017-w4a8** (`max_model_len=79,744`) behind **OminiX-API** (OpenAI HTTP `/v1/chat/completions` & Native OASP `/v1/oasp/ws` + HBM KV pinning) on an 8× Huawei Ascend 910B1 Atlas 800T A2 server.
 
 ---
 
-## 1. Full 127-Task Head-to-Head A/B: Matched OpenAI HTTP vs. Native OASP v2 (`20261210-1925`)
+## 1. DeepSeek-V4.1-Flash-1214 (Native FP8 + MXFP4 Group-32 W4A16) vs. 1017-w4a8 — Full 127-Task Matched Native OASP Sweep (`20261214-1930`)
+
+All 3 coding-agent benchmark suites (**Terminal-Bench 2.1**, **AlgoTune `algo20`**, **Frontier-CS `fcs20`** — **127 tasks**) were run end-to-end on the exact same `octos 2.1.0` + Harbor 0.24 harness (`EFFORT=low`, Native OASP WS `/v1/oasp/ws`), comparing **DeepSeek-V4.1-Flash-1214** (loaded directly from official upstream FP8/MXFP4 safetensors in pure Rust with on-the-fly MSE-optimal Group-32 INT4 W4A16 repacking and `max_model_len=110,464`) against the **DeepSeek-V4.1-Flash-1017-w4a8** Native OASP v2 baseline (`20261210-1925`, `max_model_len=79,744`).
+
+### Test Configuration & Provenance
+
+| Component | DeepSeek-V4.1-Flash-1017-w4a8 (`20261210-1925`) | **DeepSeek-V4.1-Flash-1214 (`20261214-1930`)** |
+| :--- | :--- | :--- |
+| **Hardware & CANN** | 8× Huawei Ascend 910B1 (`64 GiB` HBM/card, Atlas 800T A2), CANN `9.3.0.P257` | Same 8× Ascend 910B1, CANN `9.3.0.P257` |
+| **Model Weights** | Community `1017-w4a8` (`msmodelslim` per-channel W4A8/W8A8) | **Official upstream `1214` (`FP8_E4M3` + `MXFP4_E2M1` + `F8_E8M0`), zero `msmodelslim`** |
+| **MoE / Dense Execution** | Per-channel W4A8 (`aclnnGroupedMatmulV4`) + W8A8 | **On-the-fly Group-32 INT4 W4A16 ND (`aclnnGroupedMatmulV5`, `cos=0.9986`, `3.3×` lower quant error) + BF16 dense** |
+| **KV Capacity (`throughput` DP2)** | `max_model_len=79,744` (`623` blocks/DP) | **`max_model_len=110,464` (`864` blocks/DP, `+38.5%` headroom)** |
+| **Determinism & DSpark** | `det(R1==R2)=6/6`, `spec(K5==K0)=6/6` | **`det(R1==R2)=6/6`, `spec(K5==K0)=6/6`, `golden=5/5 EXACT`, `3.776 tok/step` live DSpark** |
+| **Harness & Transport** | `octos 2.1.0` (`sha256: 13e360429bd3...`), Harbor 0.24, Native OASP WS, `EFFORT=low` | **Exact same `octos 2.1.0` binary**, Harbor 0.24, Native OASP WS, `EFFORT=low` |
+| **Run Window** | `2026-12-10 19:25 UTC` → `2026-12-11 15:44 UTC` (`10h 31m` across 3 Native OASP stages) | `2026-12-14 19:29 UTC` → `2026-12-15 08:26 UTC` (**`12h 57m 23s`** continuous 3-stage run) |
+
+### Executive Summary: 1214 vs. 1017-w4a8 (All 127 Matched Tasks, Native OASP, `EFFORT=low`)
+
+| Suite | Model / Engine | Scored | Mean Score (All / Scored) | Nonzero (`>0`) | Paired `W/L/T` | Wall-Clock | Median / Avg Agent | LLM Calls | Input Tokens (Weighted / Med Hit) | Output Tokens | Timeouts / Backend Err |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **TB2.1** (`87`, `N=4`) | `1017-w4a8` (`79.7K` ctx) | `87/87` | `60.92%` / `60.92%` | `53` | — | `3h 39m 42s` | `326.6 s` / `541.0 s` | `2,061` | `60.74M` (`83.70%` / `93.43%`) | `2.12M` | `11` / `0` |
+| **TB2.1** (`87`, `N=4`) | **`1214` G32 W4A16 (`110.5K`)** | **`87/87`** | **`70.11%` / `70.11%`** (**`+9.20 pp`**) | **`61`** (**`+8`**) | **`14 / 6 / 67`** | `4h 45m 38s` | `418.4 s` / `690.3 s` | **`1,654`** (**`-19.7%`**) | `50.89M` (**`89.47%` / `94.18%`**) | **`1.57M`** (**`-26.0%`**) | `16` / **`0`** |
+| **Algo20** (`20`, `N=1`) | `1017-w4a8` (`79.7K` ctx) | `20/20` | `3.882×` (`HMean 1.215×`, `GMean 1.585×`) | `9` (`6` `>1×`) | — | `2h 22m 31s` | `255.5 s` / `305.9 s` | `479` | `15.40M` (`97.69%` / `95.78%`) | `0.40M` | `0` / `0` |
+| **Algo20** (`20`, `N=1`) | **`1214` G32 W4A16 (`110.5K`)** | **`20/20`** | **`5.252×`** (**`+35.3%`**, `HMean 1.640×`, `GMean 2.468×`) | **`18`** (**`14` `>1×`, `2.33×`**) | **`13 / 5 / 2`** | `3h 35m 15s` | `432.1 s` / `473.2 s` | `499` | `16.32M` (`97.09%` / **`96.95%`**) | `0.58M` | **`0`** / **`0`** |
+| **FCS20** (`20`, `N=2`) | `1017-w4a8` (`79.7K` ctx) | `19/20` | `0.2248` / `0.2367` | `12` | — | `4h 28m 54s` | `1800.1 s` / `1531.1 s` | `831` | `38.42M` (`97.14%` / `97.61%`) | `2.03M` | `13` / `0` |
+| **FCS20** (`20`, `N=2`) | **`1214` G32 W4A16 (`110.5K`)** | `19/20` | `0.1502` / `0.1581`¹ | `7`¹ | `4 / 7 / 9` | `4h 36m 30s` | `1795.2 s` / `1568.8 s` | **`460`** (**`-44.6%`**) | `23.94M` (**`97.82%` / `98.50%`**) | **`1.01M`** (**`-50.3%`**) | **`10`** / **`0`** |
+| **Total (`127` tasks)** | **`1017-w4a8` → `1214` G32 W4A16** | **`126 / 126`** | **TB2.1 `+9.20 pp` · Algo20 `+35.3%`** | **`74 → 86` (`+12`)** | **`31 / 18 / 78`** | `10h 31m → 12h 57m` | — | **`3,371 → 2,613` (`-22.5%`)** | `114.56M → 91.15M` (**`93.03%` hit, `+2.94 pp`**) | **`4.56M → 3.16M` (`-30.7%`)** | `24 → 26` TOs · **`0` backend err** |
+
+### Server-Side NPU Engine Telemetry (`20261214-1930`, `12h 57m` Continuous 3-Stage Run, `127` Trials)
+
+- **Stability:** **0 `ERROR` / 0 `FATAL` / 0 restarts / 0 HCCL or ACLNN failures** across `12h 57m 31s` continuous serving (`127` total trials).
+- **Engine steps & compute:** `657,736` total forward steps (`10,467,667` non-cached prefill tokens + `4,560,231` generated tokens = **`15,027,898` computed tokens**).
+- **DSpark speculative decoding (`K=5`):** `1,203,737` verify steps, `4,545,698` accepted tokens (**`3.776 tok/step`** average acceptance — `+5.2%` higher than `1017-w4a8`'s `3.590 tok/step`).
+- **Automatic Prefix Cache (APC):** `91,267,840 / 91,909,888` chunks hit (**`99.30%`** engine-wide hit rate).
+- **HBM KV Pinning & Preemption:** `2,526` OASP pin operations, **`0` pinned blocks / `0` pinned contexts leaked** post-run; `14` lossless LIFO KV preemptions resumed cleanly without drops.
+
+### Transparent Engineering Audit (`1214` vs. `1017-w4a8`)
+
+1. **Attribution (Weights + Execution Fidelity + Context Headroom):**
+   - The gains on TB2.1 (`+9.20 pp`) and Algo20 (`+35.3%` mean speedup, `2.0×` valid rate, `2.33×` speedup rate) reflect **both** DeepSeek's `1214` post-training improvements (parallel tool calling, `-22.5%` fewer LLM calls, `-30.7%` fewer output tokens across 127 tasks) **and** our pure-Rust Ascend 910B1 Group-32 W4A16 execution (`3.3×` lower quantization error than per-channel W4A8 + `+38.5%` larger `110,464`-token KV window).
+2. **Terminal-Bench 2.1 (`87` tasks) — Major Accuracy & Efficiency Leap:**
+   - Pass rate jumped from **`53/87` (`60.92%`) → `61/87` (`70.11%`)** (`14` wins vs. `6` losses), while cutting LLM calls **`-19.7%`** (`2,061 → 1,654`), cutting output tokens **`-26.0%`** (`2.12M → 1.57M`), raising weighted cache hit **`+5.77 pp`** (`83.70% → 89.47%`), and increasing parallel multi-tool turns (`12.4%` = `197/1,591` tool turns vs. `9.5%` = `189/1,999` on `1017-w4a8`).
+   - Wins (`14`): `bn-fit-modify`, `caffe-cifar-10`, `crack-7z-hash`, `dna-assembly`, `large-scale-text-editing`, `largest-eigenval`, `mailman`, `model-extraction-relu-logits`, `path-tracing`, `polyglot-rust-c`, `protein-assembly`, `rstan-to-pystan`, `sanitize-git-repo`, `sqlite-with-gcov`.
+   - Losses (`6`): `cancel-async-tasks`, `mteb-retrieve`, `pytorch-model-cli`, `query-optimize`, `torch-tensor-parallelism`, `write-compressor`.
+3. **AlgoTune `algo20` (`20` tasks) — Bimodal Collapse Eliminated:**
+   - Valid solutions (`>=1.0×`) **doubled** from **`9/20` (`45%`) → `18/20` (`90%`)**, and real speedups (`>1.0×`) jumped **`2.33×`** from **`6/20` (`30%`) → `14/20` (`70%`)** (`W/L/T = 13 / 5 / 2`, `0` timeouts, `0` errors).
+   - Mean speedup rose **`+35.3%`** (`3.882× → 5.252×`), clipped HMean rose **`+35.0%`** (`1.215× → 1.640×`), and clipped GMean rose **`+55.7%`** (`1.585× → 2.468×`), including breakthroughs on `cumulative-simpson-multid` (**`29.05×`** vs. `0×`), `battery-scheduling` (**`21.69×`** vs. `0×`), `btsp` (**`10.55×`** vs. `0×`), and `affine-transform-2d` (**`7.31×`** vs. `0×`).
+4. **Frontier-CS `fcs20` (`20` tasks, `N=2`) — ¹ Two Diagnosed Harness/Reasoning Interactions:**
+   - On problems where `1214` iterated normally, it posted large gains: `frontier-cs-151` (`0.0011 → 0.3266`), `frontier-cs-243` (`0.2646 → 0.4937`), `frontier-cs-183` (`0.1548 → 0.3160` in `589 s` vs. `1,800 s`), and `frontier-cs-5` (`0.4334 → 0.4422`), with **`97.82%` weighted / `98.50%` median cache hit**.
+   - However, two harness-level bottlenecks suppressed `fcs20`'s headline mean (`0.1502` vs. `0.2248`):
+     1. **Turn-1/2 `32,768`-token `MaxTokens` reasoning cap (`6` tasks with only `1` LLM call in `1,800 s`):** On hard Olympiad/NP-hard tasks (`frontier-cs-14`, `249`, `25`, `54`, `68`, plus `27` with `4` calls), `1214` exhausted the full `32,768`-token `max_output_tokens` limit inside `<think>` even at `effort=low` before emitting a tool call; `octos` treated `stop_reason=MaxTokens` with empty content/tool calls as an abnormal empty reply and retried 3–4× until hitting the `1,800 s` trial cap.
+     2. **Pre-fix `octos` context-overflow bug (`4` trials across the 127-task sweep: `frontier-cs-120`, `frontier-cs-113`, `make-mips-interpreter`, `video-processing`):** Because the apples-to-apples sweep intentionally pinned the same Dec 6 `octos 2.1.0` binary as the `1017` baseline, deep-reasoning turns hitting `110,496–110,513 > 110,464` failed instead of stripping historical `reasoning_content` and retrying (`frontier-cs-120` alone scored `0.5942` on `1017`). Fixed upstream in [`octos-org/octos#4240`](https://github.com/octos-org/octos/pull/4240).
+
+### Raw Per-Trial Reference CSVs (`1214` Sweep, `20261214-1930`)
+
+- **Terminal-Bench 2.1 (`87`):** [tb21_1214_native_oasp_low_20261214.csv](tb21_1214_native_oasp_low_20261214.csv)
+- **AlgoTune `algo20` (`20`):** [algo20_1214_native_oasp_low_20261214.csv](algo20_1214_native_oasp_low_20261214.csv)
+- **Frontier-CS `fcs20` (`20`):** [fcs20_1214_native_oasp_low_20261214.csv](fcs20_1214_native_oasp_low_20261214.csv)
+
+### Detailed Per-Task Comparison: AlgoTune `algo20` (`1017-w4a8` vs. `1214` G32 W4A16)
+
+| Task | `1017-w4a8` Speedup | **`1214` G32 Speedup** | LLM Calls (`1017` / `1214`) | Cache Hit (`1017` / `1214`) | Agent Time (`1017` / `1214`) | Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `cumulative-simpson-multid` | `0.0000×` | **`29.0489×`** | 13 / **8** | 95.6% / 94.7% | 137.9 s / 196.9 s | ok / ok |
+| `battery-scheduling` | `0.0000×` | **`21.6863×`** | 56 / **18** | 98.4% / 96.4% | 855.0 s / **229.9 s** | ok / ok |
+| `graph-isomorphism` | **`27.7946×`** | `16.6616×` | 12 / 26 | 95.7% / **97.1%** | 290.9 s / 768.8 s | ok / ok |
+| `btsp` | `0.0000×` | **`10.5487×`** | 29 / **27** | 96.4% / **97.3%** | 290.4 s / 483.1 s | ok / ok |
+| `affine-transform-2d` | `0.0000×` | **`7.3133×`** | 53 / **40** | 98.1% / 97.3% | 490.2 s / **472.5 s** | ok / ok |
+| `l0-pruning` | `2.7915×` | **`2.8731×`** | 7 / **3** | 95.7% / 95.0% | 45.9 s / 50.6 s | ok / ok |
+| `rocket-landing-optimization` | `0.0000×` | **`2.6212×`** | 18 / 33 | 95.9% / **97.0%** | 229.3 s / 637.8 s | ok / ok |
+| `communicability` | `0.0000×` | **`2.4334×`** | 10 / **7** | 95.3% / 93.6% | 109.2 s / **83.0 s** | ok / ok |
+| `unit-simplex-projection` | `0.0000×` | **`1.4455×`** | 60 / **15** | 98.9% / 96.3% | 873.3 s / **355.3 s** | ok / ok |
+| `cholesky-factorization` | `1.4552×` | `1.4374×` | 9 / **7** | 95.4% / **95.5%** | 83.5 s / 106.0 s | ok / ok |
+| `spectral-clustering` | **`1.8215×`** | `1.4374×` | 27 / 27 | 96.4% / **96.7%** | 265.7 s / 391.8 s | ok / ok |
+| `optimal-advertising` | `1.2313×` | **`1.4372×`** | 10 / 35 | 94.9% / **96.9%** | 245.4 s / 873.3 s | ok / ok |
+| `fft-convolution` | `1.0000×` | **`1.0989×`** | 6 / 16 | 94.4% / **96.3%** | 31.3 s / 202.5 s | ok / ok |
+| `polynomial-real` | `0.0000×` | **`1.0046×`** | 36 / 39 | 97.6% / 97.3% | 721.0 s / 766.2 s | ok / ok |
+| `elementwise-integration` | `0.0000×` | **`1.0000×`** | 12 / 19 | 95.3% / **96.6%** | 64.3 s / 264.3 s | ok / ok |
+| `matrix-exponential` | `1.0000×` | `1.0000×` | 51 / **38** | 98.5% / 97.9% | 466.1 s / 704.7 s | ok / ok |
+| `matrix-sqrt` | **`39.5410×`** | `1.0000×` | 23 / 25 | 97.3% / 97.0% | 216.2 s / 265.6 s | ok / ok |
+| `sparse-eigenvectors-complex` | `0.0000×` | **`1.0000×`** | 25 / 31 | 96.5% / **97.1%** | 321.0 s / 691.1 s | ok / ok |
+| `count-riemann-zeta-zeros` | `0.0000×` | `0.0000×` | 8 / 41 | 94.1% / **97.6%** | 39.0 s / 663.8 s | ok / ok |
+| `ode-nbodyproblem` | **`1.0000×`** | `0.0000×` | 14 / 44 | 95.1% / **97.2%** | 343.4 s / 1255.8 s | ok / ok |
+
+### Detailed Per-Task Comparison: Frontier-CS `fcs20` (`1017-w4a8` vs. `1214` G32 W4A16)
+
+| Problem | `1017-w4a8` Score | **`1214` G32 Score** | LLM Calls (`1017` / `1214`) | Cache Hit (`1017` / `1214`) | Agent Time (`1017` / `1214`) | Status / Note (`1214`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `frontier-cs-175` | **`0.6050`** | `0.5849` | 72 / **56** | 97.7% / **98.9%** | 1137.9 s / 1413.7 s | ok |
+| `frontier-cs-187` | **`0.6001`** | `0.5401` | 70 / **59** | 98.5% / 96.7% | 1800.2 s / **1496.8 s** | ok (vs. TO on `1017`) |
+| `frontier-cs-243` | `0.2646` | **`0.4937`** | 45 / **17** | 97.7% / 95.5% | 1800.2 s / 1800.1 s | AgentTimeoutError |
+| `frontier-cs-5` | `0.4334` | **`0.4422`** | 50 / **32** | 94.4% / **98.9%** | 1262.9 s / 1790.2 s | ok |
+| `frontier-cs-151` | `0.0011` | **`0.3266`** | 28 / 59 | 98.1% / **98.6%** | 506.6 s / 1614.0 s | ok |
+| `frontier-cs-183` | `0.1548` | **`0.3160`** | 72 / **24** | 97.9% / **98.4%** | 1800.2 s / **588.9 s** | ok (vs. TO on `1017`) |
+| `frontier-cs-85` | `0.3000` | `0.3000` | 18 / **8** | 95.1% / **96.2%** | 567.2 s / **356.6 s** | ok |
+| `frontier-cs-120` | **`0.5942`** | `0.0000` | 36 / 24 | 98.0% / **98.6%** | 1185.5 s / 1656.3 s | pre-fix `octos` ctx overflow (`110496 > 110464`) |
+| `frontier-cs-249` | **`0.5303`** | `0.0000` | 37 / 1 | 95.9% / **98.8%** | 1429.7 s / 1800.1 s | `MaxTokens` (`32K`) on Turn 1–2 → TO |
+| `frontier-cs-6` | **`0.4133`** | `0.0000` | 26 / 8 | 95.1% / **97.3%** | 1800.2 s / 1800.2 s | AgentTimeoutError |
+| `frontier-cs-50` | **`0.4109`** | `0.0000` | 66 / 37 | 97.7% / **98.3%** | 1800.1 s / 1319.8 s | ok (wrong answer) |
+| `frontier-cs-14` | **`0.1890`** | `0.0000` | 26 / 1 | 98.5% / **98.8%** | 1130.6 s / 1800.7 s | `MaxTokens` (`32K`) on Turn 1–2 → TO |
+| `frontier-cs-11` | `0.0000` | `0.0000` | 73 / 25 | 96.9% / 94.9% | 1800.1 s / 1626.1 s | empty response after 4 retries |
+| `frontier-cs-113` | `0.0000` | `0.0000` | 72 / 26 | 97.7% / 94.5% | 1800.1 s / 1511.3 s | pre-fix `octos` ctx overflow (`110496 > 110464`) |
+| `frontier-cs-145` | `0.0000` | `0.0000` | 62 / 17 | 96.9% / 95.7% | 1800.1 s / 1800.1 s | AgentTimeoutError |
+| `frontier-cs-158` | *(timeout)* | *(timeout)* | 42 / 59 | 96.2% / **98.9%** | 1800.1 s / 1800.2 s | AgentTimeoutError |
+| `frontier-cs-25` | `0.0000` | `0.0000` | 19 / 1 | 97.5% / **98.8%** | 1800.2 s / 1800.2 s | `MaxTokens` (`32K`) on Turn 1–2 → TO |
+| `frontier-cs-27` | `0.0000` | `0.0000` | 1 / 4 | 98.9% / 96.9% | 1800.1 s / 1800.1 s | AgentTimeoutError |
+| `frontier-cs-54` | `0.0000` | `0.0000` | 7 / 1 | 97.4% / **98.8%** | 1800.2 s / 1800.1 s | `MaxTokens` (`32K`) on Turn 1–2 → TO |
+| `frontier-cs-68` | `0.0000` | `0.0000` | 9 / 1 | 96.1% / **98.8%** | 1800.1 s / 1800.2 s | `MaxTokens` (`32K`) on Turn 1–2 → TO |
+
+---
+
+## 2. Full 127-Task Head-to-Head A/B (`1017-w4a8`): Matched OpenAI HTTP vs. Native OASP v2 (`20261210-1925`)
 
 All 3 coding-agent benchmark suites (**Terminal-Bench 2.1**, **AlgoTune `algo20`**, **Frontier-CS `fcs20`** — **127 tasks per arm**) were run end-to-end against the exact same `dsv41-ascend-serve` engine, `ominix-api` gateway, and `octos 2.1.0` harness at strictly matched `EFFORT=low`, varying only the transport (**OpenAI Chat Completions HTTP** vs. **Native OASP v2 WebSocket + HBM KV pinning + fits-first DP routing + reasoning context management**).
 
@@ -121,7 +232,7 @@ All 3 coding-agent benchmark suites (**Terminal-Bench 2.1**, **AlgoTune `algo20`
 
 ---
 
-## 2. Native Engine-Level OASP Micro & Concurrency A/B Benchmarks
+## 3. Native Engine-Level OASP Micro & Concurrency A/B Benchmarks
 
 `dsv41-ascend-serve` implements native engine-level OASP endpoints (`/v1/oasp/{warm,pin,unpin,chat,kv/stats}`): physical HBM KV-block pinning inside `PrefixBlockManager` (capped at 75% HBM with automatic active-OOM yield), zero-decode prefill-only warmup (`1.39 ms` cached fast-path), deep-prefix + sticky-DP routing, and delta continuation preserving DeepSeek-V4.1 interleaved `reasoning_content` across tool turns. Raw JSON artifacts: [octos_ab/](octos_ab/).
 
@@ -167,7 +278,7 @@ Self-contained `taskflow` coding suite ([scripts/bench_octos.py](../../scripts/b
 
 ---
 
-## 3. Historical Evolution: TB2.1 (`20261207` → `20261209` → `20261210`) & Pre-Native 3-Stage Baseline
+## 4. Historical Evolution: TB2.1 (`20261207` → `20261209` → `20261210`) & Pre-Native 3-Stage Baseline
 
 ### TB2.1 Progression Across OASP Iterations (`87` Tasks, `N=4`, `EFFORT=low`)
 

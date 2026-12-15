@@ -1,12 +1,14 @@
 # OminiX DS4F Ascend
 
-Pure-Rust + standalone Ascend C (`dav-c220-vec`) inference engine for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + `188.84 GiB` CPU-offloaded INT8+E8M0 Engram) on **8× Huawei Ascend 910B1** (Atlas 800T A2, CANN `9.3.0`) — **zero Python, zero PyTorch, zero Triton, zero Docker**, with **100% byte-identical deterministic inference** by default (`HCCL_DETERMINISTIC=true`, `DSpark MTP K=5 == K=0`, cross-topology `APC cold == warm`).
+Pure-Rust + standalone Ascend C (`dav-c220-vec`) inference engine for **DeepSeek-V4.1-Flash** — supporting **both** official upstream **`DeepSeek-V4.1-Flash-1214`** (`FP8_E4M3` + `MXFP4` + `F8_E8M0` loaded directly via on-the-fly MSE-optimal Group-32 INT4 W4A16 ND repacking, `max_model_len=110,464`, zero `msmodelslim`) and **`DeepSeek-V4.1-Flash-1017-w4a8`** (`492.49 GiB` W4A8/W8A8/BF16 + `188.84 GiB` CPU-offloaded Engram) on **8× Huawei Ascend 910B1** (Atlas 800T A2, CANN `9.3.0`) — **zero Python, zero PyTorch, zero Triton, zero Docker**, with **100% byte-identical deterministic inference** by default (`HCCL_DETERMINISTIC=true`, `DSpark MTP K=5 == K=0`, cross-topology `APC cold == warm`).
 
 The Ascend counterpart to [OminiX-ds4f-cluster](https://github.com/OminiX-ai/OminiX-ds4f-cluster) (Apple Silicon MLX/Metal).
 
 - **Crate guide:** [deepseek-v41-ascend/README.md](deepseek-v41-ascend/README.md)
 - **Architecture guide:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Full 127-Task Coding Agent Benchmark Reference & Raw CSVs:** [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) ([TB2.1 OASP v2](docs/benchmarks/tb21_native_oasp_v2_low_20261210.csv) · [TB2.1 OpenAI](docs/benchmarks/tb21_openai_matched_low_20261209.csv) · [Algo20 OASP v2](docs/benchmarks/algo20_native_oasp_v2_low_20261210.csv) · [Algo20 OpenAI](docs/benchmarks/algo20_openai_matched_low_20261210.csv) · [FCS20 OASP v2](docs/benchmarks/fcs20_native_oasp_v2_low_20261210.csv) · [FCS20 OpenAI](docs/benchmarks/fcs20_openai_matched_low_20261210.csv))
+- **Full 127-Task Coding Agent Benchmark Reference & Raw CSVs:** [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md)
+  - **`1214` Native FP8 + MXFP4 Group-32 W4A16 (`20261214`):** [TB2.1](docs/benchmarks/tb21_1214_native_oasp_low_20261214.csv) · [Algo20](docs/benchmarks/algo20_1214_native_oasp_low_20261214.csv) · [FCS20](docs/benchmarks/fcs20_1214_native_oasp_low_20261214.csv)
+  - **`1017-w4a8` Native OASP v2 vs. Matched OpenAI (`20261210`):** [TB2.1 OASP v2](docs/benchmarks/tb21_native_oasp_v2_low_20261210.csv) · [TB2.1 OpenAI](docs/benchmarks/tb21_openai_matched_low_20261209.csv) · [Algo20 OASP v2](docs/benchmarks/algo20_native_oasp_v2_low_20261210.csv) · [Algo20 OpenAI](docs/benchmarks/algo20_openai_matched_low_20261210.csv) · [FCS20 OASP v2](docs/benchmarks/fcs20_native_oasp_v2_low_20261210.csv) · [FCS20 OpenAI](docs/benchmarks/fcs20_openai_matched_low_20261210.csv)
 - **ADRs:**
   - [ADR-0001: CANN 9.3 Kernel Fusion, Ascend C AIV Kernels, NEON Engram & NUMA](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)
   - [ADR-0002: 100% Byte-Identical Determinism & Deep AIV Fusions](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)
@@ -55,15 +57,18 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **Terminal-Bench 2.1 (`87` tasks, `N=4`, matched `low`)** | `ominix-api` OpenAI HTTP: `49/87` (`56.32%`, `4h 20m`, `2,321` calls, `3.31M` out, `17` TO) | **Native OASP v2: `53/87` (`60.92%`, `3h 40m`, `2,061` calls, `2.12M` out, `11` TO)** | **`+4.60 pp` (`+4` tasks) · `1.18×` wall (`-40m`) · `-36%` out tok · `0` errors** |
 | **AlgoTune `algo20` (`20` tasks, `N=1`, matched `low`)** | `ominix-api` OpenAI HTTP: mean `2.678×` (`2.819×` scored, `13/20` `>=1×`, `5h 16m`, `850` calls) | **Native OASP v2: mean `3.882×` (`20/20` scored, max `39.54×`, `2h 23m`, `479` calls, `97.7%` hit)** | **`+44.9%` mean · `2.22×` wall (`-2h 54m`) · `-44%` calls · `0` errors** |
 | **Frontier-CS `fcs20` (`20` tasks, `N=2`, matched `low`)** | `ominix-api` OpenAI HTTP: mean `0.1765` (`0.1961` scored, `8/20` `>0`, `4h 32m`, `22.7M` in) | **Native OASP v2: mean `0.2248` (`0.2367` scored, `12/20` `>0`, `4h 29m`, `38.4M` in, `97.1%` hit)** | **`+27.4%` mean (`+4` nonzero) · `+69%` prompt tokens at `97.1%` hit · `0` errors** |
-| **Full 127-Task Matched Suite (`TB2.1 + Algo20 + FCS20`)** | `ominix-api` OpenAI HTTP: `123/127` scored, `70` nonzero, `14h 08m`, `3,959` calls, `6.62M` out | **Native OASP v2: `126/127` scored, `74` nonzero, `10h 31m`, `3,371` calls, `4.56M` out** | **Higher score on all 3 suites · `1.34×` wall (`-3h 37m`) · `-31%` out tok** |
+| **Full 127-Task Matched Suite (`1017-w4a8`, OASP vs OpenAI)** | `ominix-api` OpenAI HTTP: `123/127` scored, `70` nonzero, `14h 08m`, `3,959` calls, `6.62M` out | **Native OASP v2: `126/127` scored, `74` nonzero, `10h 31m`, `3,371` calls, `4.56M` out** | **Higher score on all 3 suites · `1.34×` wall (`-3h 37m`) · `-31%` out tok** |
+| **Terminal-Bench 2.1 (`1214` G32 W4A16 vs `1017-w4a8`, OASP)** | `1017-w4a8` (`79.7K` ctx): `53/87` (`60.92%`, `2,061` calls, `2.12M` out, `83.7%` hit) | **`1214` Native G32 (`110.5K`): `61/87` (`70.11%`, `1,654` calls, `1.57M` out, `89.5%` hit)** | **`+9.20 pp` (`14W/6L`) · `-19.7%` calls · `-26.0%` out tok · `0` backend err** |
+| **AlgoTune `algo20` (`1214` G32 W4A16 vs `1017-w4a8`, OASP)** | `1017-w4a8`: mean `3.882×` (`9/20` `>=1×`, `6/20` `>1×`, HMean `1.215×`, GMean `1.585×`) | **`1214` Native G32: mean `5.252×` (`18/20` `>=1×`, `14/20` `>1×`, HMean `1.640×`, GMean `2.468×`)** | **`+35.3%` mean · `2.0×` valid · `2.33×` speedup rate (`13W/5L`) · `0` TOs** |
+| **Frontier-CS `fcs20` (`1214` G32 W4A16 vs `1017-w4a8`, OASP)** | `1017-w4a8`: mean `0.2248` (`0.2367` scored, `12/20` `>0`, `831` calls, `97.1%` hit) | **`1214` Native G32: mean `0.1502` (`0.1581` scored, `7/20` `>0`, `460` calls, `97.8%` hit)** | **Wins on `151`/`243`/`183`/`5`; `6` Turn-1 `32K` `MaxTokens` + `2` pre-fix `octos` overflows** |
 
-Full 127-task A/B per-task tables, KV-pressure & `octos C=1..16` raw JSONs ([octos_ab/](docs/benchmarks/octos_ab/)), and `20h 19m` continuous 5-stage NPU telemetry (`25.48M` computed tokens, **`99.26%` APC hit rate**, **`3.590 tok/step` DSpark accept**, `3,295` HBM pins / `0` leaks, `26` lossless KV preemptions, `0` errors): [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md). Reproduce with [scripts/bench_oasp_kv_pressure.py](scripts/bench_oasp_kv_pressure.py) and [scripts/bench_octos.py](scripts/bench_octos.py).
+Full 127-task `1214` vs. `1017-w4a8` and OASP vs. OpenAI per-task tables, KV-pressure & `octos C=1..16` raw JSONs ([octos_ab/](docs/benchmarks/octos_ab/)), and continuous NPU telemetry (**`99.30%` APC hit rate**, **`3.776 tok/step` DSpark accept** across `12h 57m` on `1214`; **`99.26%` APC** across `20h 19m` on `1017-w4a8`; `0` errors / `0` leaked pins): [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md). Reproduce with [scripts/bench_oasp_kv_pressure.py](scripts/bench_oasp_kv_pressure.py) and [scripts/bench_octos.py](scripts/bench_octos.py).
 
 ---
 
 ## Custom Ascend C (`dav-c220-vec`) AIV & ARM64 NEON Kernels
 
-All **17 standalone Ascend C (`dav-c220-vec`) AIV kernels** (**16 active in production** + 1 retained bit-exact Cube-vs-AIV study kernel) live in [deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp](deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp), compile at `cargo build` time via `ccec` + `ld.lld` ([build.rs](deepseek-v41-ascend/build.rs)), and run inside `AclGraph` via `aclrtLaunchKernelWithHostArgs` with zero ACLNN workspace allocations (~1,300+ kernel launches eliminated per step). Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.2 and [ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)–[ADR-0004](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md).
+All **19 standalone Ascend C (`dav-c220-vec`) AIV kernels** (**18 active in production** + 1 retained bit-exact Cube-vs-AIV study kernel) live in [deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp](deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp), compile at `cargo build` time via `ccec` + `ld.lld` ([build.rs](deepseek-v41-ascend/build.rs)), and run inside `AclGraph` via `aclrtLaunchKernelWithHostArgs` with zero ACLNN workspace allocations (~1,300+ kernel launches eliminated per step). Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.2 and [ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)–[ADR-0004](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md).
 
 | # | Kernel | Scope / Fused Ops (Launches) | Hardware Parity | Speedup (910B1) | Status |
 | :---: | :--- | :--- | :--- | :---: | :---: |
@@ -84,7 +89,9 @@ All **17 standalone Ascend C (`dav-c220-vec`) AIV kernels** (**16 active in prod
 | 15 | `dsv41_fused_kv_norm_rope_scatter` | Target (`40L`) + DSpark (`3L`) `RMSNorm + RoPE + paged scatter` (`120 -> 40`) | **`0` bit diffs** | **`5.85×–12.24×`** | Active |
 | 16 | `dsv41_fused_mhc_collapse_norm` | Boundary `mhc_collapse + RMSNorm` (L0, post-Engram L1/L14, DSpark) | **100% bit-exact** | Boundary fusion | Active |
 | 17 | `dsv41_fused_mhc_post_collapse_norm` | `mhc_post + collapse(next_pre) + RMSNorm (+ I8)` (hides 80× `mhc_pre`) | **`0/0/0` diffs** | **`3.30×–5.65×`** | Active |
-| *CPU* | `dequant_engram_row_256` | Kunpeng-920 192-core 16-lane ARM64 NEON INT8+E8M0 → BF16 ([engram.rs](deepseek-v41-ascend/src/engram.rs)) | **100% bit-exact** | Zero-stall `188.84 GiB` | Active |
+| 18 | `dsv41_fused_router_pack_ep8_bf16_384` | `1214` W4A16 Target ZeroSync EP8 pre-AllGather `E=384, K=6` + BF16 pack (`440 -> 40`) | **100% bit-exact** | ZeroSync EP8 | Active (`1214`) |
+| 19 | `dsv41_fused_unpack_mask_bf16_384` | `1214` W4A16 Target ZeroSync EP8 post-AllGather BF16 unpack + local mask (`400 -> 40`) | **100% bit-exact** | ZeroSync EP8 | Active (`1214`) |
+| *CPU* | `dequant_engram_row_256` | Kunpeng-920 192-core 16-lane ARM64 NEON INT8/FP8+E8M0 → BF16 ([engram.rs](deepseek-v41-ascend/src/engram.rs)) | **100% bit-exact** | Zero-stall `188.84 GiB` | Active |
 
 ---
 
@@ -93,7 +100,7 @@ All **17 standalone Ascend C (`dav-c220-vec`) AIV kernels** (**16 active in prod
 ### Prerequisites
 - **Hardware:** 8× Huawei Ascend 910B1 (64 GiB HBM each, Atlas 800T A2, `aarch64` Linux) with `>= 512 GiB` host RAM (for CPU-offloaded Engram tables).
 - **Software:** Huawei CANN `9.3.0` (`ccec` + `ld.lld` + `libascendcl.so` + `libhccl.so` + `libopapi_transformer.so`), `g++` (for C++ stdlib headers used by `ccec`), Rust `1.85+` (`cargo`).
-- **Weights:** `DeepSeek-V4.1-Flash-1017-w4a8` safetensors directory (`DSV41_MODEL_DIR`).
+- **Weights:** Official `DeepSeek-V4.1-Flash-1214` (`FP8_E4M3` + `MXFP4` + `F8_E8M0`, loaded directly with zero conversion) or `DeepSeek-V4.1-Flash-1017-w4a8` safetensors directory (`DSV41_MODEL_DIR`).
 
 ### 1. Clone, Build & Run Unit Tests
 ```bash
