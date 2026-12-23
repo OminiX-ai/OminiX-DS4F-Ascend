@@ -22,6 +22,7 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 tokio-stream = "0.1"
 uuid = { version = "1", features = ["v4"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 
 [[bin]]
 name = "dsv41-ascend-smoke"
@@ -46,3 +47,7 @@ path = "src/bin/dsv41_ascend_serve.rs"
 [[bin]]
 name = "dsv41-bench"
 path = "src/bin/bench_client.rs"
+
+[[bin]]
+name = "dsv41-vision-smoke"
+path = "src/bin/vision_smoke.rs"

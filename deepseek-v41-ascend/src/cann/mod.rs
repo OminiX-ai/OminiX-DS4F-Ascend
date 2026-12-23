@@ -1,6 +1,7 @@
 pub mod ffi;
 
-use anyhow::{bail, Result};
+pub use ffi::HcclRootInfo;
+use anyhow::{bail, Context, Result};
 use ffi::*;
 use std::ffi::{c_void, CStr, CString};
 use std::ptr;
@@ -1299,6 +1300,11 @@ impl HcclHandle {
         Ok(info)
     }
 
+    pub fn get_root_info_on_device(device_id: i32) -> Result<HcclRootInfo> {
+        check_acl(unsafe { aclrtSetDevice(device_id) }, "aclrtSetDevice(get_root_info)")?;
+        Self::get_root_info()
+    }
+
     pub fn init_root_info(world_size: usize, root_info: &HcclRootInfo, rank: usize) -> Result<Self> {
         let mut comm: HcclComm = ptr::null_mut();
         check_hccl(
@@ -1319,6 +1325,127 @@ impl HcclHandle {
             world_size,
             name,
         })
+    }
+
+    /// Initialize cross-node HCCL communicators concurrently across all local devices on this node
+    /// via `HcclCommInitRootInfo` (one OS thread per local NPU so all global ranks join together
+    /// without deadlocking).
+    pub fn init_root_info_parallel(
+        local_devices: &[i32],
+        world_size: usize,
+        rank_offset: usize,
+        root_info: &HcclRootInfo,
+    ) -> Result<Vec<Self>> {
+        let mut handles = Vec::with_capacity(local_devices.len());
+        for (local_idx, &dev_id) in local_devices.iter().enumerate() {
+            let global_rank = rank_offset + local_idx;
+            let info = root_info.clone();
+            let h = std::thread::Builder::new()
+                .name(format!("hccl-init-r{global_rank}"))
+                .spawn(move || -> Result<Self> {
+                    check_acl(
+                        unsafe { aclrtSetDevice(dev_id) },
+                        "aclrtSetDevice(init_root_info_parallel)",
+                    )?;
+                    Self::init_root_info(world_size, &info, global_rank)
+                })?;
+            handles.push((global_rank, h));
+        }
+        let mut out = Vec::with_capacity(local_devices.len());
+        for (global_rank, h) in handles {
+            let comm = h
+                .join()
+                .map_err(|_| anyhow::anyhow!("HCCL init thread panicked for global_rank={global_rank}"))??;
+            out.push(comm);
+        }
+        Ok(out)
+    }
+
+    /// Initialize an HCCL communicator from a Huawei rank-table JSON file via
+    /// `HcclCommInitClusterInfo` (operates directly over NPU RoCE links with zero host TCP!).
+    pub fn init_cluster_info(cluster_file: &str, world_size: usize, rank: usize) -> Result<Self> {
+        let c_path = CString::new(cluster_file)
+            .with_context(|| format!("Invalid NUL byte in rank_table path '{cluster_file}'"))?;
+        let mut comm: HcclComm = ptr::null_mut();
+        check_hccl(
+            unsafe { HcclCommInitClusterInfo(c_path.as_ptr(), rank as u32, &mut comm) },
+            "HcclCommInitClusterInfo",
+        )?;
+        let mut buf = [0u8; 128];
+        let rc = unsafe { HcclGetCommName(comm, buf.as_mut_ptr() as *mut std::ffi::c_char) };
+        let name = if rc == HCCL_SUCCESS {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        } else {
+            String::new()
+        };
+        Ok(Self {
+            comm,
+            rank,
+            world_size,
+            name,
+        })
+    }
+
+    /// Initialize cross-node HCCL communicators concurrently across all local devices via
+    /// `HcclCommInitClusterInfo` (rank-table JSON over pure NPU RoCE fabric).
+    /// NOTE: On CANN 9.3.0, `HcclCommInitClusterInfo` binds port 60000 and may only be called
+    /// ONCE per NPU device; reuse `comms[0].comm` for `HcclRoceChannel` control-plane traffic.
+    pub fn init_cluster_info_parallel(
+        local_devices: &[i32],
+        world_size: usize,
+        rank_offset: usize,
+        cluster_file: &str,
+    ) -> Result<Vec<Self>> {
+        let mut handles = Vec::with_capacity(local_devices.len());
+        for (local_idx, &dev_id) in local_devices.iter().enumerate() {
+            let global_rank = rank_offset + local_idx;
+            let file_owned = cluster_file.to_string();
+            let h = std::thread::Builder::new()
+                .name(format!("hccl-rt-r{global_rank}"))
+                .spawn(move || -> Result<Self> {
+                    check_acl(
+                        unsafe { aclrtSetDevice(dev_id) },
+                        "aclrtSetDevice(init_cluster_info_parallel)",
+                    )?;
+                    Self::init_cluster_info(&file_owned, world_size, global_rank)
+                })?;
+            handles.push((global_rank, h));
+        }
+        let mut out = Vec::with_capacity(local_devices.len());
+        for (global_rank, h) in handles {
+            let comm = h.join().map_err(|_| {
+                anyhow::anyhow!("HCCL rank-table init thread panicked for global_rank={global_rank}")
+            })??;
+            out.push(comm);
+        }
+        Ok(out)
+    }
+
+    pub fn send_u8(
+        &self,
+        dev_ptr: *mut c_void,
+        count: u64,
+        dest_rank: u32,
+        stream: AclrtStream,
+    ) -> Result<()> {
+        check_hccl(
+            unsafe { HcclSend(dev_ptr, count, HCCL_DATA_TYPE_UINT8, dest_rank, self.comm, stream) },
+            "HcclSend(u8)",
+        )
+    }
+
+    pub fn recv_u8(
+        &self,
+        dev_ptr: *mut c_void,
+        count: u64,
+        src_rank: u32,
+        stream: AclrtStream,
+    ) -> Result<()> {
+        check_hccl(
+            unsafe { HcclRecv(dev_ptr, count, HCCL_DATA_TYPE_UINT8, src_rank, self.comm, stream) },
+            "HcclRecv(u8)",
+        )
     }
 
     pub fn init_all(devices: &[i32]) -> Result<Vec<Self>> {
@@ -3632,6 +3759,84 @@ pub mod ops {
         )?;
         let (ws, len) = ctx.ensure_workspace(ws_size)?;
         check_aclnn(unsafe { aclnnSigmoid(ws, len, exec, ctx.stream) }, "aclnnSigmoid")
+    }
+
+    pub fn silu(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnSiluGetWorkspaceSize(tx.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnSiluGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnSilu(ws, len, exec, ctx.stream) }, "aclnnSilu")
+    }
+
+    pub fn gelu(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnGeluGetWorkspaceSize(tx.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnGeluGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnGelu(ws, len, exec, ctx.stream) }, "aclnnGelu")
+    }
+
+    pub fn softmax(ctx: &mut DeviceCtx, x: &Tensor, dim: i64, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnSoftmaxGetWorkspaceSize(tx.0, dim, to.0, &mut ws_size, &mut exec) },
+            "aclnnSoftmaxGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnSoftmax(ws, len, exec, ctx.stream) }, "aclnnSoftmax")
+    }
+
+    /// Async device-to-device byte-range copy on `ctx.stream` (used for zero-sync vision embedding splice).
+    pub fn copy_d2d_bytes_async(
+        ctx: &DeviceCtx,
+        dst: &mut Tensor,
+        dst_byte_offset: usize,
+        src: &Tensor,
+        src_byte_offset: usize,
+        nbytes: usize,
+    ) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            dst_byte_offset + nbytes <= dst.buf.bytes && src_byte_offset + nbytes <= src.buf.bytes,
+            "copy_d2d_bytes_async out of bounds: dst={}..{}/{}, src={}..{}/{}",
+            dst_byte_offset,
+            dst_byte_offset + nbytes,
+            dst.buf.bytes,
+            src_byte_offset,
+            src_byte_offset + nbytes,
+            src.buf.bytes
+        );
+        let dst_ptr = unsafe { (dst.buf.ptr as *mut u8).add(dst_byte_offset) as *mut c_void };
+        let src_ptr = unsafe { (src.buf.ptr as *const u8).add(src_byte_offset) as *const c_void };
+        check_acl(
+            unsafe {
+                aclrtMemcpyAsync(
+                    dst_ptr,
+                    nbytes,
+                    src_ptr,
+                    nbytes,
+                    ACL_MEMCPY_DEVICE_TO_DEVICE,
+                    ctx.stream,
+                )
+            },
+            "aclrtMemcpyAsync(D2D)",
+        )
     }
 
     pub fn softplus(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {

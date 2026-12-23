@@ -2,6 +2,7 @@ use crate::chat::{Detok, ThinkSplit, Tokens};
 use crate::dspark::DsparkProposeBatch;
 use crate::kv_cache::{PrefixBlockManager, KV_BLOCK_SIZE};
 use crate::model::{DeepSeekV41Engine, StepBatch};
+use crate::vision::{CachedImage, PreprocessedImage, VisionEmbeds, IMAGE_TOKEN_ID};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -54,6 +55,11 @@ pub enum StreamEvent {
 
 pub struct GenerateRequest {
     pub prompt_ids: Vec<i32>,
+    /// Optional collision-free cache-key token IDs (identical length to `prompt_ids`, with
+    /// negative SHA-256 sentinels at image token positions). `None` for text-only requests.
+    pub cache_ids: Option<Vec<i32>>,
+    /// Optional precomputed BF16 vision embeddings aligned 1:1 with `IMAGE_TOKEN_ID` positions in `prompt_ids`.
+    pub vision_embeds: Option<Arc<VisionEmbeds>>,
     pub thinking: bool,
     pub sampling: SamplingParams,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
@@ -106,6 +112,10 @@ enum SchedulerControl {
     },
     KvStats {
         reply: oneshot::Sender<Vec<DpKvStats>>,
+    },
+    EncodeVision {
+        preps: Vec<PreprocessedImage>,
+        reply: oneshot::Sender<Result<Vec<Arc<CachedImage>>, String>>,
     },
 }
 
@@ -337,6 +347,12 @@ fn adaptive_spec_k(max_b_dp: usize, max_spec_k: usize) -> usize {
 struct ActiveSeq {
     seq_slot: usize,
     all_ids: Vec<i32>,
+    /// Optional collision-free cache-key token IDs (same length as `all_ids`; `None` for text-only).
+    cache_ids: Option<Vec<i32>>,
+    /// Optional precomputed BF16 vision embeddings for every `IMAGE_TOKEN_ID` in the prompt.
+    vision_embeds: Option<Arc<VisionEmbeds>>,
+    /// Prefix sum of `IMAGE_TOKEN_ID` counts over `prompt_len` (`len == prompt_len + 1` when multimodal, else empty).
+    vision_prefix_counts: Vec<usize>,
     prompt_len: usize,
     cached_prompt_tokens: usize,
     /// Number of tokens whose KV cache has already been computed (starts at `cached_prompt_tokens`).
@@ -360,6 +376,21 @@ struct ActiveSeq {
     pin_ctx_id: Option<String>,
     pin_ttl_ms: Option<u64>,
     tx: mpsc::UnboundedSender<StreamEvent>,
+}
+
+impl ActiveSeq {
+    #[inline]
+    fn cache_key(&self) -> &[i32] {
+        self.cache_ids.as_deref().unwrap_or(&self.all_ids)
+    }
+
+    #[inline]
+    fn push_tok(&mut self, tok: i32) {
+        self.all_ids.push(tok);
+        if let Some(ref mut cids) = self.cache_ids {
+            cids.push(tok);
+        }
+    }
 }
 
 struct DeferredEmit {
@@ -470,7 +501,7 @@ fn emit_token_to_seq(
         return true;
     }
 
-    seq.all_ids.push(next_tok);
+    seq.push_tok(next_tok);
     let piece = seq.detok.push(tokens, next_tok);
     let was_in_content = seq.split.in_content();
     let (r_delta, c_delta) = seq.split.push(&piece);
@@ -570,6 +601,14 @@ impl WaitingItem {
         match self {
             WaitingItem::New(r) => &r.prompt_ids,
             WaitingItem::Preempted(s) => &s.all_ids,
+        }
+    }
+
+    #[inline]
+    fn cache_key(&self) -> &[i32] {
+        match self {
+            WaitingItem::New(r) => r.cache_ids.as_deref().unwrap_or(&r.prompt_ids),
+            WaitingItem::Preempted(s) => s.cache_key(),
         }
     }
 }
@@ -679,13 +718,12 @@ impl DpReplicaState {
             // zero NPU compute — pin immediately and complete in <50 µs!
             if let Some(WaitingItem::New(req)) = self.waiting.front() {
                 if req.warm_only {
-                    let align_len = (req.prompt_ids.len() / 256) * 256;
+                    let ckey = req.cache_ids.as_deref().unwrap_or(&req.prompt_ids);
+                    let align_len = (ckey.len() / 256) * 256;
                     let cached_full = if align_len == 0 {
                         0
                     } else {
-                        // probe_prefix_hit_tokens checks up to (len-1)/256, so pass align_len+1
-                        // or check full chunks directly via a quick probe.
-                        let mut probe = req.prompt_ids[..align_len].to_vec();
+                        let mut probe = ckey[..align_len].to_vec();
                         probe.push(0);
                         self.blk_mgr.probe_prefix_hit_tokens(&probe)
                     };
@@ -693,9 +731,10 @@ impl DpReplicaState {
                         let WaitingItem::New(req) = self.waiting.pop_front().unwrap() else { unreachable!() };
                         if let (Some(cid), Some(ttl)) = (req.pin_ctx_id, req.pin_ttl_ms) {
                             if ttl > 0 && align_len > 0 {
+                                let ck = req.cache_ids.as_deref().unwrap_or(&req.prompt_ids);
                                 self.blk_mgr.pin_prefix(
                                     cid,
-                                    &req.prompt_ids[..align_len],
+                                    &ck[..align_len],
                                     Duration::from_millis(ttl),
                                     now,
                                 );
@@ -762,6 +801,9 @@ impl DpReplicaState {
                 if req.warm_only {
                     let align_len = (req.prompt_ids.len() / 256) * 256;
                     req.prompt_ids.truncate(align_len);
+                    if let Some(ref mut cids) = req.cache_ids {
+                        cids.truncate(align_len);
+                    }
                 }
             }
             let Some(seq_slot) = self.free_seq_slots.pop_front() else {
@@ -771,7 +813,7 @@ impl DpReplicaState {
             let prev_apc_q = self.blk_mgr.prefix_cache_queries;
             let prev_apc_h = self.blk_mgr.prefix_cache_hits;
             let (mut swa_blocks, mut c2_blocks, matched_tokens, last_hash) =
-                self.blk_mgr.match_prefix(item.ids());
+                self.blk_mgr.match_prefix(item.cache_key());
 
             let mut alloc_ok = true;
             while swa_blocks.len() < need_swa {
@@ -818,8 +860,8 @@ impl DpReplicaState {
                 break;
             }
 
-            if item.ids().len() >= 256 {
-                let h0 = PrefixBlockManager::hash_256(0, &item.ids()[..256]);
+            if item.cache_key().len() >= 256 {
+                let h0 = PrefixBlockManager::hash_256(0, &item.cache_key()[..256]);
                 self.tick += 1;
                 self.known_prefix_hashes.insert(h0, self.tick);
             }
@@ -828,9 +870,26 @@ impl DpReplicaState {
                 WaitingItem::New(req) => {
                     let prompt_len = req.prompt_ids.len();
                     let seed = req.sampling.seed.unwrap_or(0x5eed_cafe_1234_5678);
+                    let vision_prefix_counts = if req.vision_embeds.is_some() {
+                        let mut pc = Vec::with_capacity(prompt_len + 1);
+                        pc.push(0usize);
+                        let mut acc = 0usize;
+                        for &id in &req.prompt_ids {
+                            if id == IMAGE_TOKEN_ID {
+                                acc += 1;
+                            }
+                            pc.push(acc);
+                        }
+                        pc
+                    } else {
+                        Vec::new()
+                    };
                     self.active.push(ActiveSeq {
                         seq_slot,
                         all_ids: req.prompt_ids,
+                        cache_ids: req.cache_ids,
+                        vision_embeds: req.vision_embeds,
+                        vision_prefix_counts,
                         prompt_len,
                         cached_prompt_tokens: matched_tokens,
                         computed_len: matched_tokens,
@@ -1093,6 +1152,8 @@ impl DpReplicaState {
             return_top_logprobs: need_top_lp,
             return_full_logits: need_full_logits,
             is_dummy: false,
+            vision_row_indices: Vec::new(),
+            vision_embeds_bf16: Vec::new(),
         };
         (batch, SchedBatch::Verify { k_ver, entries })
     }
@@ -1115,6 +1176,8 @@ impl DpReplicaState {
         let mut swa_block_tables = Vec::new();
         let mut c2_block_tables = Vec::new();
         let mut logit_token_indices = Vec::new();
+        let mut vision_row_indices = Vec::new();
+        let mut vision_embeds_bf16 = Vec::new();
         let mut need_top_lp = 0usize;
         let mut need_full_logits = false;
         // `(active_idx, produces_next_token, new_computed_len)`
@@ -1166,6 +1229,7 @@ impl DpReplicaState {
                 continue;
             }
 
+            let batch_tok_base = token_ids.len();
             for pos in start..end {
                 token_ids.push(seq.all_ids[pos]);
                 positions.push(pos as i32);
@@ -1174,6 +1238,25 @@ impl DpReplicaState {
                     if pos >= 2 { seq.all_ids[pos - 2] } else { -1 },
                     if pos >= 1 { seq.all_ids[pos - 1] } else { -1 },
                 ]);
+            }
+            if let Some(ref vis) = seq.vision_embeds {
+                let vis_end = end.min(seq.prompt_len);
+                if start < vis_end && vis_end < seq.vision_prefix_counts.len() {
+                    let v0 = seq.vision_prefix_counts[start];
+                    let v1 = seq.vision_prefix_counts[vis_end];
+                    if v1 > v0 {
+                        let mut v_cur = v0;
+                        vision_row_indices.reserve(v1 - v0);
+                        vision_embeds_bf16.reserve((v1 - v0) * vis.dim);
+                        for pos in start..vis_end {
+                            if seq.all_ids[pos] == IMAGE_TOKEN_ID {
+                                vision_row_indices.push(batch_tok_base + (pos - start));
+                                vision_embeds_bf16.extend_from_slice(vis.row_slice(v_cur));
+                                v_cur += 1;
+                            }
+                        }
+                    }
+                }
             }
             seq_slots.push(seq.seq_slot);
             cu_seqlens_q.push(token_ids.len() as i32);
@@ -1215,6 +1298,8 @@ impl DpReplicaState {
             return_top_logprobs: need_top_lp,
             return_full_logits: need_full_logits,
             is_dummy: false,
+            vision_row_indices,
+            vision_embeds_bf16,
         };
         (batch, scheduled)
     }
@@ -1333,6 +1418,24 @@ impl ContinuousScheduler {
             self.inbox.1.notify_one();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// Encode one or more preprocessed images serially on Node 0 Device 0 (zero interference with LLM steps).
+    pub async fn encode_vision(
+        &self,
+        preps: Vec<PreprocessedImage>,
+    ) -> Result<Vec<Arc<CachedImage>>, String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.0.push(InboxItem::Control(SchedulerControl::EncodeVision {
+                preps,
+                reply: tx,
+            }));
+            self.inbox.1.notify_one();
+        }
+        rx.await
+            .unwrap_or_else(|_| Err("vision scheduler channel closed".into()))
     }
 }
 
@@ -1456,6 +1559,29 @@ fn scheduler_loop(
                             .collect();
                         let _ = reply.send(stats);
                     }
+                    SchedulerControl::EncodeVision { preps, reply } => {
+                        let mut encoded = Vec::with_capacity(preps.len());
+                        let mut err: Option<String> = None;
+                        for prep in preps {
+                            let sha256 = prep.sha256;
+                            let num_tokens = prep.plan.num_tokens;
+                            match engine.encode_vision(Arc::new(prep)) {
+                                Ok(embeds) => encoded.push(Arc::new(CachedImage {
+                                    sha256,
+                                    num_tokens,
+                                    embeds,
+                                })),
+                                Err(e) => {
+                                    err = Some(format!("{e:#}"));
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = reply.send(match err {
+                            Some(e) => Err(e),
+                            None => Ok(encoded),
+                        });
+                    }
                 },
             }
         }
@@ -1481,9 +1607,10 @@ fn scheduler_loop(
                     .iter()
                     .map(|r| r.active.len() + r.waiting.len())
                     .collect();
+                let ckey = req.cache_ids.as_deref().unwrap_or(&req.prompt_ids);
                 let hits: Vec<usize> = replicas
                     .iter()
-                    .map(|r| r.blk_mgr.probe_prefix_hit_tokens(&req.prompt_ids))
+                    .map(|r| r.blk_mgr.probe_prefix_hit_tokens(ckey))
                     .collect();
                 let free_swa: Vec<usize> = replicas
                     .iter()
@@ -1743,7 +1870,7 @@ fn scheduler_loop(
                             seq.generated_tokens += 1;
                             metrics.generation_tokens_total.fetch_add(1, Ordering::Relaxed);
                             if next_tok != tokens.eos {
-                                seq.all_ids.push(next_tok);
+                                seq.push_tok(next_tok);
                             }
                             let finish_reason = if next_tok == tokens.eos {
                                 Some("stop")
@@ -1785,7 +1912,7 @@ fn scheduler_loop(
                                 seq.generated_tokens += 1;
                                 metrics.generation_tokens_total.fetch_add(1, Ordering::Relaxed);
                                 if tok != tokens.eos {
-                                    seq.all_ids.push(tok);
+                                    seq.push_tok(tok);
                                 }
                                 let finish_reason = if tok == tokens.eos {
                                     Some("stop")
@@ -2066,7 +2193,7 @@ fn scheduler_loop(
                 let seq = &mut rep.active[seq_idx];
                 while (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
                     let c = seq.sealed_chunks;
-                    let chunk_toks = &seq.all_ids[c * 256..(c + 1) * 256];
+                    let chunk_toks = &seq.cache_key()[c * 256..(c + 1) * 256];
                     let h = PrefixBlockManager::hash_256(seq.last_apc_hash, chunk_toks);
                     let b0 = seq.swa_blocks[c * 2];
                     let b1 = seq.swa_blocks[c * 2 + 1];
@@ -2116,12 +2243,13 @@ fn scheduler_loop(
             for idx in (0..rep.active.len()).rev() {
                 if dp_finished[dp][idx] {
                     let seq = rep.active.swap_remove(idx);
-                    if let (Some(cid), Some(ttl_ms)) = (seq.pin_ctx_id, seq.pin_ttl_ms) {
+                    if let (Some(cid), Some(ttl_ms)) = (seq.pin_ctx_id.clone(), seq.pin_ttl_ms) {
                         if ttl_ms > 0 && seq.computed_len >= 256 {
-                            let seal_end = seq.computed_len.min(seq.all_ids.len());
+                            let ckey = seq.cache_key();
+                            let seal_end = seq.computed_len.min(ckey.len());
                             rep.blk_mgr.pin_prefix(
                                 cid,
-                                &seq.all_ids[..seal_end],
+                                &ckey[..seal_end],
                                 Duration::from_millis(ttl_ms),
                                 retire_now,
                             );
@@ -2221,6 +2349,8 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let req = GenerateRequest {
             prompt_ids: (1..=prompt_len as i32).collect(),
+            cache_ids: None,
+            vision_embeds: None,
             thinking: false,
             sampling: SamplingParams {
                 max_tokens: 10000,

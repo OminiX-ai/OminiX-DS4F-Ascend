@@ -1,7 +1,12 @@
 use crate::chat::{thinking_of, ChatRequest, Template, Tokens};
-use crate::config::ParallelMode;
+use crate::config::ParallelPlan;
+use crate::kv_cache::KV_BLOCK_SIZE;
 use crate::scheduler::{ContinuousScheduler, GenerateRequest, SamplingParams, StreamEvent};
 use crate::tools::{parse_dsv41_tool_calls, ToolCallStreamFilter};
+use crate::vision::{
+    expand_image_tokens, load_image_bytes, preprocess_image_bytes, sha256_bytes, CachedImage,
+    PreprocessedImage, VisionCache, VisionConfig, VisionEmbeds,
+};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -68,12 +73,17 @@ impl OaspEngineCtxStore {
 
 pub struct ServerState {
     pub model_name: String,
-    pub mode: ParallelMode,
+    pub mode: ParallelPlan,
     pub max_model_len: usize,
+    pub num_kv_blocks: usize,
+    pub load_mtp: bool,
+    pub kdn_profile_id: String,
     pub template: Template,
     pub tokens: Arc<Tokens>,
     pub scheduler: ContinuousScheduler,
     pub oasp_ctxs: RwLock<OaspEngineCtxStore>,
+    pub vision_config: Option<VisionConfig>,
+    pub vision_cache: std::sync::Mutex<VisionCache>,
 }
 
 fn unix_secs() -> u64 {
@@ -105,21 +115,59 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .with_state(state)
 }
 
-async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
-    Json(json!({
+pub fn build_health_payload(
+    model_name: &str,
+    plan: ParallelPlan,
+    max_model_len: usize,
+    num_kv_blocks: usize,
+    load_mtp: bool,
+    vision_enabled: bool,
+    kdn_profile_id: &str,
+) -> Value {
+    let input_modalities = if vision_enabled {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    };
+    json!({
         "status": "ok",
         "engine": "ominix-ascend-rust",
         "oasp_native": true,
         "python": false,
-        "model": st.model_name,
-        "mode": st.mode.name(),
-        "dp_size": st.mode.dp_size(),
-        "tp_size": st.mode.tp_size(),
-        "ep_size": st.mode.ep_size(),
-    }))
+        "model": model_name,
+        "mode": plan.name(),
+        "nnodes": plan.nnodes,
+        "local_npus": plan.local_npus,
+        "world_size": plan.world_size(),
+        "dp_size": plan.dp_size(),
+        "tp_size": plan.tp_size(),
+        "ep_size": plan.ep_size(),
+        "dspark_ep_size": plan.dspark_ep_size(),
+        "parallel_plan": plan,
+        "max_model_len": max_model_len,
+        "num_kv_blocks_per_dp": num_kv_blocks,
+        "cluster_kv_tokens": num_kv_blocks * KV_BLOCK_SIZE * plan.dp_size(),
+        "dspark_mtp": load_mtp,
+        "vision": vision_enabled,
+        "input_modalities": input_modalities,
+        "kdn_profile_id": kdn_profile_id,
+    })
+}
+
+async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
+    Json(build_health_payload(
+        &st.model_name,
+        st.mode,
+        st.max_model_len,
+        st.num_kv_blocks,
+        st.load_mtp,
+        st.vision_config.is_some(),
+        &st.kdn_profile_id,
+    ))
 }
 
 async fn list_models(State(st): State<Arc<ServerState>>) -> Json<Value> {
+    let vision = st.vision_config.is_some();
     Json(json!({
         "object": "list",
         "data": [{
@@ -128,6 +176,9 @@ async fn list_models(State(st): State<Arc<ServerState>>) -> Json<Value> {
             "created": unix_secs(),
             "owned_by": "ominix-ascend-rust",
             "max_model_len": st.max_model_len,
+            "vision": vision,
+            "input_modalities": if vision { json!(["text", "image"]) } else { json!(["text"]) },
+            "kdn_profile_id": st.kdn_profile_id,
         }]
     }))
 }
@@ -192,6 +243,195 @@ fn parse_sampling(body: &Value, max_allowed: usize) -> SamplingParams {
     }
 }
 
+/// Prepared tokenized prompt with optional multimodal image embeddings and collision-free cache key.
+struct PreparedPrompt {
+    prompt_ids: Vec<i32>,
+    cache_ids: Option<Vec<i32>>,
+    vision_embeds: Option<Arc<VisionEmbeds>>,
+}
+
+impl PreparedPrompt {
+    fn cache_key_owned(&self) -> Vec<i32> {
+        self.cache_ids
+            .clone()
+            .unwrap_or_else(|| self.prompt_ids.clone())
+    }
+}
+
+/// Render chat messages with multimodal `image_url`/`input_image` extraction, tokenize,
+/// decode/preprocess/encode any images (with SHA-256 LRU caching on Device 0), and expand
+/// each `<｜deepseek_image｜>` placeholder into its exact aligned `num_tokens` embeddings.
+async fn prepare_multimodal_prompt(
+    st: &Arc<ServerState>,
+    messages: &Value,
+    tools: &Option<Value>,
+    thinking: bool,
+    effort: &Option<Value>,
+) -> Result<PreparedPrompt, Response> {
+    let (rendered_text, image_urls) = st
+        .template
+        .render_prompt_multimodal(&ChatRequest {
+            messages: messages.clone(),
+            tools: tools.clone(),
+            thinking,
+            effort: effort.clone(),
+        })
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": format!("Template error: {e}")}})),
+            )
+                .into_response()
+        })?;
+    let raw_ids = st.tokens.encode(&rendered_text).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("Tokenize error: {e}")}})),
+        )
+            .into_response()
+    })?;
+
+    if raw_ids.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "Empty prompt after template rendering", "type": "invalid_request_error", "code": "invalid_request_error"}})),
+        )
+            .into_response());
+    }
+
+    if image_urls.is_empty() {
+        if raw_ids.len() >= st.max_model_len {
+            return Err(context_length_exceeded_response(
+                raw_ids.len(),
+                st.max_model_len,
+            ));
+        }
+        return Ok(PreparedPrompt {
+            prompt_ids: raw_ids,
+            cache_ids: None,
+            vision_embeds: None,
+        });
+    }
+
+    let Some(vcfg) = st.vision_config.clone() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "image inputs are not enabled on this server (vision weights not loaded)"}})),
+        )
+            .into_response());
+    };
+
+    // Decode raw image bytes + compute SHA-256 on blocking pool; check LRU cache before preprocessing/ViT!
+    let decoded_bytes: Vec<(Vec<u8>, [u8; 32])> = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(image_urls.len());
+        for (idx, url) in image_urls.iter().enumerate() {
+            let bytes = load_image_bytes(url)
+                .map_err(|e| format!("image[{idx}] decode URL failed: {e}"))?;
+            let sha = sha256_bytes(&bytes);
+            out.push((bytes, sha));
+        }
+        Ok::<_, String>(out)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": format!("Image decode task failed: {e}")}})),
+        )
+            .into_response()
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": e}})),
+        )
+            .into_response()
+    })?;
+
+    let mut resolved: Vec<Option<Arc<CachedImage>>> = vec![None; decoded_bytes.len()];
+    let mut miss_positions: Vec<usize> = Vec::new();
+    let mut miss_bytes: Vec<Vec<u8>> = Vec::new();
+    {
+        let mut cache = st.vision_cache.lock().unwrap();
+        for (idx, (bytes, sha)) in decoded_bytes.into_iter().enumerate() {
+            if let Some(hit) = cache.get(&sha) {
+                resolved[idx] = Some(hit);
+            } else {
+                miss_positions.push(idx);
+                miss_bytes.push(bytes);
+            }
+        }
+    }
+
+    if !miss_bytes.is_empty() {
+        let vcfg_c = vcfg.clone();
+        let preps: Vec<PreprocessedImage> = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(miss_bytes.len());
+            for (k, bytes) in miss_bytes.iter().enumerate() {
+                let prep = preprocess_image_bytes(bytes, &vcfg_c)
+                    .map_err(|e| format!("image[{k}] preprocess failed: {e}"))?;
+                out.push(prep);
+            }
+            Ok::<_, String>(out)
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": format!("Image preprocess task failed: {e}")}})),
+            )
+                .into_response()
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": e}})),
+            )
+                .into_response()
+        })?;
+
+        let encoded = st.scheduler.encode_vision(preps).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": format!("Vision encoding failed: {e}")}})),
+            )
+                .into_response()
+        })?;
+
+        let mut cache = st.vision_cache.lock().unwrap();
+        for (pos, img) in miss_positions.into_iter().zip(encoded.into_iter()) {
+            cache.insert(Arc::clone(&img));
+            resolved[pos] = Some(img);
+        }
+    }
+
+    let imgs: Vec<Arc<CachedImage>> = resolved
+        .into_iter()
+        .map(|o| o.expect("all images resolved"))
+        .collect();
+    let (prompt_ids, cache_ids, embeds) =
+        expand_image_tokens(&raw_ids, &imgs, vcfg.image_token_id).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": e}})),
+            )
+                .into_response()
+        })?;
+
+    if prompt_ids.len() >= st.max_model_len {
+        return Err(context_length_exceeded_response(
+            prompt_ids.len(),
+            st.max_model_len,
+        ));
+    }
+
+    Ok(PreparedPrompt {
+        prompt_ids,
+        cache_ids: Some(cache_ids),
+        vision_embeds: Some(Arc::new(embeds)),
+    })
+}
+
 async fn chat_completions(
     State(st): State<Arc<ServerState>>,
     Json(body): Json<Value>,
@@ -210,43 +450,12 @@ async fn chat_completions(
         .map(|a| !a.is_empty())
         .unwrap_or(false);
     let (thinking, effort) = thinking_of(&body);
-    let rendered_text = match st.template.render_prompt(&ChatRequest {
-        messages,
-        tools,
-        thinking,
-        effort,
-    }) {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": format!("Template error: {e}")}})),
-            )
-                .into_response();
-        }
+    let prepared = match prepare_multimodal_prompt(&st, &messages, &tools, thinking, &effort).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
-    let prompt_ids = match st.tokens.encode(&rendered_text) {
-        Ok(ids) => ids,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": format!("Tokenize error: {e}")}})),
-            )
-                .into_response();
-        }
-    };
-    if prompt_ids.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": "Empty prompt after template rendering", "type": "invalid_request_error", "code": "invalid_request_error"}})),
-        )
-            .into_response();
-    }
-    if prompt_ids.len() >= st.max_model_len {
-        return context_length_exceeded_response(prompt_ids.len(), st.max_model_len);
-    }
 
-    let max_allowed = st.max_model_len.saturating_sub(prompt_ids.len()).max(1);
+    let max_allowed = st.max_model_len.saturating_sub(prepared.prompt_ids.len()).max(1);
     let sampling = parse_sampling(&body, max_allowed);
     let stream_req = body
         .get("stream")
@@ -260,7 +469,9 @@ async fn chat_completions(
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.scheduler.submit(GenerateRequest {
-        prompt_ids,
+        prompt_ids: prepared.prompt_ids,
+        cache_ids: prepared.cache_ids,
+        vision_embeds: prepared.vision_embeds,
         thinking,
         sampling: sampling.clone(),
         tx,
@@ -595,7 +806,10 @@ async fn oasp_kv_stats(State(st): State<Arc<ServerState>>) -> Json<Value> {
     Json(json!({
         "engine": "ominix-ascend-rust",
         "oasp_native": true,
+        "nnodes": st.mode.nnodes,
+        "world_size": st.mode.world_size(),
         "dp_size": st.mode.dp_size(),
+        "kdn_profile_id": st.kdn_profile_id,
         "stored_contexts": stored_contexts,
         "replicas": replicas,
     }))
@@ -746,55 +960,6 @@ fn context_length_exceeded_response(prompt_len: usize, max_model_len: usize) -> 
         .into_response()
 }
 
-/// Render and tokenize OASP messages using the model's official chat template without mutating
-/// conversation history. Returns OpenAI-standard `400 context_length_exceeded` when the prompt
-/// exceeds `max_model_len` so agent clients (e.g. `octos`) perform context management/compaction.
-fn render_and_encode_oasp_prompt(
-    st: &ServerState,
-    messages: &[Value],
-    tools: &Option<Value>,
-    thinking: bool,
-    effort: &Option<Value>,
-) -> Result<Vec<i32>, Response> {
-    let rendered = st
-        .template
-        .render_prompt(&ChatRequest {
-            messages: Value::Array(messages.to_vec()),
-            tools: tools.clone(),
-            thinking,
-            effort: effort.clone(),
-        })
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": format!("Template error: {e}")}})),
-            )
-                .into_response()
-        })?;
-    let prompt_ids = st.tokens.encode(&rendered).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": format!("Tokenize error: {e}")}})),
-        )
-            .into_response()
-    })?;
-
-    if prompt_ids.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": "Empty prompt after template rendering", "type": "invalid_request_error", "code": "invalid_request_error"}})),
-        )
-            .into_response());
-    }
-    if prompt_ids.len() >= st.max_model_len {
-        return Err(context_length_exceeded_response(
-            prompt_ids.len(),
-            st.max_model_len,
-        ));
-    }
-    Ok(prompt_ids)
-}
-
 async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
     let (messages, tools, preferred_dp, parent_id, thinking, effort) =
         match resolve_oasp_messages(&st, &body).await {
@@ -802,14 +967,9 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
             Err((status, err)) => return (status, Json(err)).into_response(),
         };
 
-    let prompt_ids = match render_and_encode_oasp_prompt(
-        &st,
-        &messages,
-        &tools,
-        thinking,
-        &effort,
-    ) {
-        Ok(ids) => ids,
+    let msg_val = Value::Array(messages.clone());
+    let prepared = match prepare_multimodal_prompt(&st, &msg_val, &tools, thinking, &effort).await {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
 
@@ -826,9 +986,11 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     let is_async = body.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let stored_ids = prompt_ids.clone();
+    let stored_ids = prepared.cache_key_owned();
     st.scheduler.submit(GenerateRequest {
-        prompt_ids,
+        prompt_ids: prepared.prompt_ids,
+        cache_ids: prepared.cache_ids,
+        vision_embeds: prepared.vision_embeds,
         thinking,
         sampling: SamplingParams {
             max_tokens: 1,
@@ -937,18 +1099,13 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         .map(|a| !a.is_empty())
         .unwrap_or(false);
 
-    let prompt_ids = match render_and_encode_oasp_prompt(
-        &st,
-        &messages,
-        &tools,
-        thinking,
-        &effort,
-    ) {
-        Ok(ids) => ids,
+    let msg_val = Value::Array(messages.clone());
+    let prepared = match prepare_multimodal_prompt(&st, &msg_val, &tools, thinking, &effort).await {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
 
-    let max_allowed = st.max_model_len.saturating_sub(prompt_ids.len()).max(1);
+    let max_allowed = st.max_model_len.saturating_sub(prepared.prompt_ids.len()).max(1);
     let sampling = parse_sampling(&body, max_allowed);
     let include_usage = body
         .get("stream_options")
@@ -974,9 +1131,11 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     let sched_pin_ttl = explicit_pin_ttl.or(tool_wait_pin_ttl);
 
     let (tx, rx) = mpsc::unbounded_channel();
-    let base_prompt_ids = prompt_ids.clone();
+    let base_prompt_ids = prepared.cache_key_owned();
     st.scheduler.submit(GenerateRequest {
-        prompt_ids,
+        prompt_ids: prepared.prompt_ids,
+        cache_ids: prepared.cache_ids,
+        vision_embeds: prepared.vision_embeds,
         thinking,
         sampling,
         tx,
@@ -1250,5 +1409,33 @@ mod tests {
         let msg = body["error"]["message"].as_str().unwrap();
         assert!(msg.contains("maximum context length is 79744 tokens"));
         assert!(msg.contains("84896 tokens"));
+    }
+
+    #[test]
+    fn health_payload_exposes_full_topology_vision_and_kdn_profile() {
+        let plan = ParallelPlan::auto(3, 8).unwrap();
+        let v = build_health_payload(
+            "dsv41",
+            plan,
+            131_072,
+            4608,
+            true,
+            true,
+            "dsv41-mla-c2-v1",
+        );
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["mode"], "dp3-tp8-ep24-dspark8");
+        assert_eq!(v["nnodes"], 3);
+        assert_eq!(v["local_npus"], 8);
+        assert_eq!(v["world_size"], 24);
+        assert_eq!(v["dp_size"], 3);
+        assert_eq!(v["tp_size"], 8);
+        assert_eq!(v["ep_size"], 24);
+        assert_eq!(v["dspark_ep_size"], 8);
+        assert_eq!(v["parallel_plan"]["dspark_ep"], 8);
+        assert_eq!(v["vision"], true);
+        assert_eq!(v["input_modalities"], json!(["text", "image"]));
+        assert_eq!(v["kdn_profile_id"], "dsv41-mla-c2-v1");
+        assert_eq!(v["cluster_kv_tokens"], 4608 * KV_BLOCK_SIZE * 3);
     }
 }

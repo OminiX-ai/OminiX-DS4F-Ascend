@@ -8,7 +8,7 @@ use crate::cann::{
     check_acl, check_aclnn, contiguous_strides, last_acl_err, DType, DeviceBuf, DeviceCtx,
     PinnedBuf, Tensor,
 };
-use crate::config::{LayerRole, ModelConfig, ParallelMode};
+use crate::config::{LayerRole, ModelConfig, ParallelPlan};
 use crate::engram::{build_fp8_e4m3_lut, EngramTables};
 use crate::safetensors::{MmapShard, SafeTensorsStore, TensorMeta};
 use anyhow::{bail, Context, Result};
@@ -187,7 +187,7 @@ pub struct RankWeights {
     pub global_rank: usize,
     pub dp_rank: usize,
     pub tp_rank: usize,
-    pub mode: ParallelMode,
+    pub mode: ParallelPlan,
     pub embed: Tensor,          // [129280, 5120] BF16
     pub norm: Tensor,           // [5120] BF16
     pub head_nz: Tensor,        // [5120, vocab_size/TP] BF16 NZ
@@ -1930,9 +1930,10 @@ fn load_dspark(
     store: &SafeTensorsStore,
     shards: &std::collections::HashMap<String, std::sync::Arc<crate::safetensors::MmapShard>>,
     cfg: &ModelConfig,
-    global_rank: usize,
+    dspark_ep_rank: usize,
     tp_rank: usize,
     tp_size: usize,
+    dspark_ep_size: usize,
     vocab_start: usize,
     vocab_len: usize,
     ctx: &mut DeviceCtx,
@@ -2000,8 +2001,8 @@ fn load_dspark(
     let q_out_per_tp = (tc.num_attention_heads * tc.head_dim) / tp_size;
     let wo_b_k_per_tp = (tc.o_groups * tc.o_lora_rank) / tp_size;
 
-    let n_local_experts = tc.dspark_n_routed_experts / 8; // 128 / 8 = 16
-    let e_start = global_rank * n_local_experts;
+    let n_local_experts = tc.dspark_n_routed_experts / dspark_ep_size; // e.g. 128 / 8 = 16 (EP8), 128 / 16 = 8 (EP16)
+    let e_start = dspark_ep_rank * n_local_experts;
     let n13_dspark = 2 * tc.moe_intermediate_size;
     let dspark_w13_elems = n_local_experts * tc.hidden_size * n13_dspark;
     let dspark_w2_elems = n_local_experts * tc.moe_intermediate_size * tc.hidden_size;
@@ -2300,13 +2301,13 @@ fn load_dspark(
     })
 }
 
-/// Load all weights for one NPU rank (`global_rank` in `0..8`) into its HBM.
-/// Designed to run across 8 parallel OS threads (16 MiB stack each), sharing one zero-copy `SafeTensorsStore`.
+/// Load all weights for one NPU rank (`global_rank` in `0..plan.world_size()`) into its HBM.
+/// Designed to run across `plan.local_npus` parallel OS threads (16 MiB stack each), sharing one zero-copy `SafeTensorsStore`.
 pub fn load_rank_weights(
     store: &SafeTensorsStore,
     cfg: &ModelConfig,
     engram_tables: &EngramTables,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     global_rank: usize,
     load_mtp: bool,
     ctx: &mut DeviceCtx,
@@ -2374,8 +2375,12 @@ pub fn load_rank_weights(
     let q_out_per_tp = (tc.num_attention_heads * tc.head_dim) / tp_size;
     let wo_b_k_per_tp = (tc.o_groups * tc.o_lora_rank) / tp_size;
 
-    let n_local_experts = tc.n_routed_experts / 8; // 384 / 8 = 48
-    let e_start = global_rank * n_local_experts;
+    let ep_size = mode.ep_size();
+    let ep_rank = mode.ep_rank_of(global_rank);
+    let n_local_experts = tc.n_routed_experts / ep_size;
+    let e_start = ep_rank * n_local_experts;
+    let dspark_ep_size = mode.dspark_ep_size();
+    let dspark_ep_rank = mode.dspark_ep_rank_of(global_rank);
 
     // Detect routed expert checkpoint format: `1017-w4a8` (`weight_scale`) vs native `1214` (`scale` MXFP4)
     let is_w4a16_routed = !store.contains(&format!("layers.0.ffn.experts.{e_start}.w1.weight_scale"));
@@ -2383,7 +2388,7 @@ pub fn load_rank_weights(
     // Ping-pong all-pinned routed host scratches shared across BOTH 40L routed + 3L DSpark BF16!
     let shards_snap = store.snapshot_shards();
     let (min_w13_bytes, min_w2_bytes) = if load_mtp && !is_w4a16_routed {
-        let ds_local = tc.dspark_n_routed_experts / 8;
+        let ds_local = tc.dspark_n_routed_experts / dspark_ep_size;
         (
             ds_local * tc.hidden_size * (2 * tc.moe_intermediate_size) * 2,
             ds_local * tc.moe_intermediate_size * tc.hidden_size * 2,
@@ -2673,9 +2678,10 @@ pub fn load_rank_weights(
             store,
             &shards_snap,
             cfg,
-            global_rank,
+            dspark_ep_rank,
             tp_rank,
             tp_size,
+            dspark_ep_size,
             vocab_shard_start,
             vocab_shard_len,
             ctx,
