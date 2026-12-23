@@ -167,6 +167,8 @@ pub struct KdnExportResponse {
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_push: Option<PipelinePushReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<Vec<i32>>,
     pub chunks: Vec<KdnExportChunkOut>,
 }
 
@@ -1871,6 +1873,7 @@ fn handle_kdn_export(
         swa_recompute_hint,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         tcp_push,
+        prompt_tokens: req.prompt_tokens.map(|t| t[..t.len().min(exported_tokens)].to_vec()),
         chunks: chunks_out,
     })
 }

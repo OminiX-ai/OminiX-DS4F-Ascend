@@ -1250,17 +1250,49 @@ fn context_length_exceeded_response(prompt_len: usize, max_model_len: usize) -> 
 }
 
 async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
-    let (messages, tools, preferred_dp, parent_id, thinking, effort) =
-        match resolve_oasp_messages(&st, &body).await {
-            Ok(v) => v,
-            Err((status, err)) => return (status, Json(err)).into_response(),
-        };
+    let direct_prompt_tokens: Option<Vec<i32>> = body
+        .get("prompt_tokens")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().map(|n| n as i32))
+                .collect::<Vec<i32>>()
+        })
+        .filter(|v| !v.is_empty());
 
-    let msg_val = Value::Array(messages.clone());
-    let prepared = match prepare_multimodal_prompt(&st, &msg_val, &tools, thinking, &effort).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+    let (messages, tools, preferred_dp, parent_id, thinking, effort, prompt_ids, cache_ids, vision_embeds, stored_ids) =
+        if let Some(toks) = direct_prompt_tokens {
+            let dp = body
+                .get("dp_idx")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let stored = toks.clone();
+            (Vec::new(), None, dp, None, false, None, toks, None, None, stored)
+        } else {
+            let (messages, tools, preferred_dp, parent_id, thinking, effort) =
+                match resolve_oasp_messages(&st, &body).await {
+                    Ok(v) => v,
+                    Err((status, err)) => return (status, Json(err)).into_response(),
+                };
+            let msg_val = Value::Array(messages.clone());
+            let prepared = match prepare_multimodal_prompt(&st, &msg_val, &tools, thinking, &effort).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let stored = prepared.cache_key_owned();
+            (
+                messages,
+                tools,
+                preferred_dp,
+                parent_id,
+                thinking,
+                effort,
+                prepared.prompt_ids,
+                prepared.cache_ids,
+                prepared.vision_embeds,
+                stored,
+            )
+        };
 
     let ctx_id = body
         .get("ctx_id")
@@ -1275,11 +1307,10 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     let is_async = body.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let stored_ids = prepared.cache_key_owned();
     st.scheduler.submit(GenerateRequest {
-        prompt_ids: prepared.prompt_ids,
-        cache_ids: prepared.cache_ids,
-        vision_embeds: prepared.vision_embeds,
+        prompt_ids,
+        cache_ids,
+        vision_embeds,
         thinking,
         sampling: SamplingParams {
             max_tokens: 1,
