@@ -114,11 +114,17 @@ async fn main() -> Result<()> {
         .max(KV_BLOCK_SIZE);
     let num_kv_blocks = engine.num_kv_blocks;
     let kdn_profile_id = engine.cfg.kdn_profile_id();
+    let node_id = std::env::var("DSV41_NODE_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("ascend-910b-{}", mode.name()));
     let vision_config = engine.vision_config.clone();
     let vision_enabled = vision_config.is_some();
     let scheduler = ContinuousScheduler::start(
         engine,
         Arc::clone(&tokens),
+        model_name.clone(),
         max_seqs_per_dp,
         max_batched_tokens,
         max_spec_k,
@@ -126,6 +132,7 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(ServerState {
         model_name,
+        node_id: node_id.clone(),
         mode,
         max_model_len,
         num_kv_blocks,
@@ -142,7 +149,7 @@ async fn main() -> Result<()> {
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
-        "Listening on http://{addr} (max_model_len={max_model_len}, vision={vision_enabled}, kdn_profile_id={kdn_profile_id}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,kv/stats}}, /metrics)"
+        "Listening on http://{addr} (node_id={node_id}, max_model_len={max_model_len}, vision={vision_enabled}, kdn_profile_id={kdn_profile_id}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,kv/stats,kv/directory,kv/export,kv/import}}, /metrics)"
     );
     axum::serve(listener, app).await?;
     Ok(())

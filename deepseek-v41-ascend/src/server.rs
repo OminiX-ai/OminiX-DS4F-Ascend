@@ -1,7 +1,12 @@
 use crate::chat::{thinking_of, ChatRequest, Template, Tokens};
 use crate::config::ParallelPlan;
+use crate::kdn_bridge::parse_transfer_policy;
 use crate::kv_cache::KV_BLOCK_SIZE;
-use crate::scheduler::{ContinuousScheduler, GenerateRequest, SamplingParams, StreamEvent};
+use crate::scheduler::{
+    ContinuousScheduler, GenerateRequest, KdnExportRequest, KdnImportRequest, SamplingParams,
+    StreamEvent,
+};
+use lmkdn::addressing::{ChunkId, KvDirectorySnapshot};
 use crate::tools::{parse_dsv41_tool_calls, ToolCallStreamFilter};
 use crate::vision::{
     expand_image_tokens, load_image_bytes, preprocess_image_bytes, sha256_bytes, CachedImage,
@@ -73,6 +78,7 @@ impl OaspEngineCtxStore {
 
 pub struct ServerState {
     pub model_name: String,
+    pub node_id: String,
     pub mode: ParallelPlan,
     pub max_model_len: usize,
     pub num_kv_blocks: usize,
@@ -111,6 +117,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/oasp/unpin", post(oasp_unpin))
         .route("/v1/oasp/chat", post(oasp_chat))
         .route("/v1/oasp/kv/stats", get(oasp_kv_stats))
+        .route("/v1/oasp/kv/directory", get(oasp_kv_directory))
+        .route("/v1/oasp/kv/export", post(oasp_kv_export))
+        .route("/v1/oasp/kv/import", post(oasp_kv_import))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
 }
@@ -806,6 +815,7 @@ async fn oasp_kv_stats(State(st): State<Arc<ServerState>>) -> Json<Value> {
     Json(json!({
         "engine": "ominix-ascend-rust",
         "oasp_native": true,
+        "node_id": st.node_id,
         "nnodes": st.mode.nnodes,
         "world_size": st.mode.world_size(),
         "dp_size": st.mode.dp_size(),
@@ -813,6 +823,285 @@ async fn oasp_kv_stats(State(st): State<Arc<ServerState>>) -> Json<Value> {
         "stored_contexts": stored_contexts,
         "replicas": replicas,
     }))
+}
+
+/// Builds the canonical `GET /v1/oasp/kv/directory` payload: compatible with direct
+/// `lmkdn::KvDirectorySnapshot` deserialization AND exposes top-level `kdn_profile_id`.
+pub fn build_kdn_directory_payload(snap: &KvDirectorySnapshot, kdn_profile_id: &str) -> Value {
+    let mut v = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("kdn_profile_id".to_string(), json!(kdn_profile_id));
+    }
+    v
+}
+
+async fn oasp_kv_directory(State(st): State<Arc<ServerState>>) -> Json<Value> {
+    let snap = st
+        .scheduler
+        .kdn_directory(
+            st.node_id.clone(),
+            st.model_name.clone(),
+            st.kdn_profile_id.clone(),
+        )
+        .await;
+    Json(build_kdn_directory_payload(&snap, &st.kdn_profile_id))
+}
+
+async fn oasp_kv_export(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
+    let ctx_id = body
+        .get("ctx_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut preferred_dp = body
+        .get("dp_idx")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+
+    let mut prompt_tokens: Option<Vec<i32>> = body
+        .get("prompt_tokens")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().map(|n| n as i32))
+                .collect::<Vec<i32>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    if prompt_tokens.is_none() {
+        if let Some(ref cid) = ctx_id {
+            match st.oasp_ctxs.write().await.get(cid) {
+                Some(stored) => {
+                    if preferred_dp.is_none() {
+                        preferred_dp = Some(stored.dp_idx);
+                    }
+                    prompt_tokens = Some(stored.token_ids);
+                }
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({
+                            "ok": false,
+                            "error": {
+                                "code": "ctx_not_found",
+                                "message": format!("ctx_id '{cid}' not found")
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    let chunk_ids: Option<Vec<ChunkId>> = match body.get("chunk_ids").and_then(|v| v.as_array()) {
+        Some(arr) if !arr.is_empty() => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(hex) = item.as_str() else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"ok": false, "error": {"message": "chunk_ids elements must be 64-char hex strings"}})),
+                    )
+                        .into_response();
+                };
+                match ChunkId::from_hex(hex) {
+                    Ok(cid) => parsed.push(cid),
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"ok": false, "error": {"message": format!("invalid chunk_id '{hex}': {e}")}})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    if prompt_tokens.is_none() && chunk_ids.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"message": "Provide 'ctx_id', 'prompt_tokens', or 'chunk_ids'"}})),
+        )
+            .into_response();
+    }
+
+    let policy = match parse_transfer_policy(body.get("policy").and_then(|v| v.as_str())) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": {"message": format!("{e}")}})),
+            )
+                .into_response();
+        }
+    };
+    let bitplane = body.get("bitplane").and_then(|v| v.as_bool());
+    let target_tcp_addr = body
+        .get("target_tcp_addr")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target_node_id = body
+        .get("target_node_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let return_base64 = body
+        .get("return_base64")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| target_tcp_addr.is_none());
+
+    let req = KdnExportRequest {
+        ctx_id,
+        prompt_tokens,
+        chunk_ids,
+        preferred_dp,
+        policy,
+        bitplane,
+        target_tcp_addr,
+        target_node_id,
+        return_base64,
+        model_id: st.model_name.clone(),
+        profile_id: st.kdn_profile_id.clone(),
+        node_id: st.node_id.clone(),
+    };
+
+    match st.scheduler.kdn_export(req).await {
+        Ok(resp) => Json(serde_json::to_value(&resp).unwrap_or_else(|_| json!({"ok": true}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"message": e}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn oasp_kv_import(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
+    let ctx_id = body
+        .get("ctx_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("kdn_{}", Uuid::new_v4().simple()));
+    let preferred_dp = body
+        .get("dp_idx")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let pin_ttl_ms = body
+        .get("pin_ttl_ms")
+        .and_then(|v| v.as_u64())
+        .or(Some(120_000));
+
+    let prompt_tokens: Option<Vec<i32>> = body
+        .get("prompt_tokens")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().map(|n| n as i32))
+                .collect::<Vec<i32>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    let mut chunks_base64: Vec<String> = Vec::new();
+    if let Some(arr) = body.get("chunks_base64").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                chunks_base64.push(s.to_string());
+            }
+        }
+    }
+    if let Some(arr) = body.get("chunks").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                chunks_base64.push(s.to_string());
+            } else if let Some(s) = item.get("frame_base64").and_then(|v| v.as_str()) {
+                chunks_base64.push(s.to_string());
+            }
+        }
+    }
+
+    let source_tcp_addr = body
+        .get("source_tcp_addr")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut chunk_ids: Vec<ChunkId> = Vec::new();
+    if let Some(arr) = body.get("chunk_ids").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(hex) = item.as_str() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": {"message": "chunk_ids elements must be 64-char hex strings"}})),
+                )
+                    .into_response();
+            };
+            match ChunkId::from_hex(hex) {
+                Ok(cid) => chunk_ids.push(cid),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"ok": false, "error": {"message": format!("invalid chunk_id '{hex}': {e}")}})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    if chunks_base64.is_empty() && (source_tcp_addr.is_none() || chunk_ids.is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "message": "Provide 'chunks_base64' / 'chunks' or ('source_tcp_addr' + 'chunk_ids')"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    let prompt_tokens_for_store = prompt_tokens.clone();
+    let req = KdnImportRequest {
+        ctx_id: ctx_id.clone(),
+        prompt_tokens,
+        chunks_base64,
+        source_tcp_addr,
+        chunk_ids,
+        preferred_dp,
+        pin_ttl_ms,
+        model_id: st.model_name.clone(),
+        profile_id: st.kdn_profile_id.clone(),
+        node_id: st.node_id.clone(),
+    };
+
+    match st.scheduler.kdn_import(req).await {
+        Ok(resp) => {
+            if let Some(toks) = prompt_tokens_for_store {
+                st.oasp_ctxs.write().await.insert(StoredEngineCtx {
+                    ctx_id: resp.ctx_id.clone(),
+                    dp_idx: resp.dp_idx,
+                    messages: Vec::new(),
+                    tools: None,
+                    thinking: false,
+                    effort: None,
+                    token_ids: toks,
+                    last_used_ms: unix_ms(),
+                });
+            }
+            Json(serde_json::to_value(&resp).unwrap_or_else(|_| json!({"ok": true}))).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"message": e}})),
+        )
+            .into_response(),
+    }
 }
 
 async fn oasp_pin(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
@@ -1437,5 +1726,21 @@ mod tests {
         assert_eq!(v["input_modalities"], json!(["text", "image"]));
         assert_eq!(v["kdn_profile_id"], "dsv41-mla-c2-v1");
         assert_eq!(v["cluster_kv_tokens"], 4608 * KV_BLOCK_SIZE * 3);
+    }
+
+    #[test]
+    fn kdn_directory_payload_is_valid_lmkdn_snapshot_with_profile_id() {
+        let snap = KvDirectorySnapshot {
+            node_id: "ascend-910b-cluster-throughput".into(),
+            replica_id: "dp2".into(),
+            epoch: 7,
+            generated_unix_ms: 1_700_000_000_000,
+            entries: vec![],
+        };
+        let v = build_kdn_directory_payload(&snap, "dsv41-mla-c2-v1");
+        assert_eq!(v["node_id"], "ascend-910b-cluster-throughput");
+        assert_eq!(v["kdn_profile_id"], "dsv41-mla-c2-v1");
+        let parsed: KvDirectorySnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed, snap);
     }
 }

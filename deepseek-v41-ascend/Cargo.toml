@@ -23,6 +23,7 @@ futures-util = "0.3"
 tokio-stream = "0.1"
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+lmkdn = { path = "../../LMKDN" }
 
 [[bin]]
 name = "dsv41-ascend-smoke"
@@ -51,3 +52,7 @@ path = "src/bin/bench_client.rs"
 [[bin]]
 name = "dsv41-vision-smoke"
 path = "src/bin/vision_smoke.rs"
+
+[[bin]]
+name = "dsv41-kdn-smoke"
+path = "src/bin/kdn_smoke.rs"

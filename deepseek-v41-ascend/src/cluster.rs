@@ -23,6 +23,7 @@ use crate::cann::ffi::{
 use crate::cann::HcclRootInfo;
 use crate::config::{ClusterConfig, ModelConfig, ParallelPlan};
 use crate::dspark::DsparkProposeBatch;
+use crate::kdn_bridge::AscendChunkBlocks;
 use crate::model::{StepBatch, StepOutput};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -755,6 +756,15 @@ enum WireStepCmd {
         k_draft: usize,
         force_graph_capture: bool,
     },
+    KdnGatherChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    },
+    KdnScatterChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+    },
     Shutdown,
 }
 
@@ -771,6 +781,16 @@ pub enum ClusterStepCmd {
         b_cap: usize,
         k_draft: usize,
         force_graph_capture: bool,
+    },
+    KdnGatherChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    },
+    KdnScatterChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        slab_bin: Vec<u8>,
     },
     Shutdown,
 }
@@ -817,6 +837,29 @@ impl ClusterStepCmd {
                     bin,
                 )
             }
+            Self::KdnGatherChunk {
+                dp_idx,
+                blocks,
+                include_swa,
+            } => (
+                WireStepCmd::KdnGatherChunk {
+                    dp_idx: *dp_idx,
+                    blocks: *blocks,
+                    include_swa: *include_swa,
+                },
+                bin,
+            ),
+            Self::KdnScatterChunk {
+                dp_idx,
+                blocks,
+                slab_bin,
+            } => (
+                WireStepCmd::KdnScatterChunk {
+                    dp_idx: *dp_idx,
+                    blocks: *blocks,
+                },
+                slab_bin.clone(),
+            ),
             Self::Shutdown => (WireStepCmd::Shutdown, bin),
         }
     }
@@ -858,6 +901,20 @@ impl ClusterStepCmd {
                     force_graph_capture,
                 })
             }
+            WireStepCmd::KdnGatherChunk {
+                dp_idx,
+                blocks,
+                include_swa,
+            } => Ok(Self::KdnGatherChunk {
+                dp_idx,
+                blocks,
+                include_swa,
+            }),
+            WireStepCmd::KdnScatterChunk { dp_idx, blocks } => Ok(Self::KdnScatterChunk {
+                dp_idx,
+                blocks,
+                slab_bin: bin.to_vec(),
+            }),
             WireStepCmd::Shutdown => Ok(Self::Shutdown),
         }
     }
@@ -876,6 +933,7 @@ struct WireStepOut {
 enum WireStepResp {
     ForwardStep(Vec<(usize, WireStepOut)>),
     DsparkPropose(Vec<(usize, Vec<Vec<i32>>)>),
+    KdnGatherChunk,
     Ack,
     Err(String),
 }
@@ -884,6 +942,7 @@ enum WireStepResp {
 pub enum ClusterStepResp {
     ForwardStep(Vec<(usize, StepOutput)>),
     DsparkPropose(Vec<(usize, Vec<Vec<i32>>)>),
+    KdnGatherChunk(Vec<u8>),
     Ack,
     Err(String),
 }
@@ -920,6 +979,7 @@ impl ClusterStepResp {
                 (WireStepResp::ForwardStep(w_all), bin)
             }
             Self::DsparkPropose(dp_outs) => (WireStepResp::DsparkPropose(dp_outs.clone()), bin),
+            Self::KdnGatherChunk(slab_bin) => (WireStepResp::KdnGatherChunk, slab_bin.clone()),
             Self::Ack => (WireStepResp::Ack, bin),
             Self::Err(e) => (WireStepResp::Err(e.clone()), bin),
         }
@@ -953,6 +1013,7 @@ impl ClusterStepResp {
                 Ok(Self::ForwardStep(out))
             }
             WireStepResp::DsparkPropose(v) => Ok(Self::DsparkPropose(v)),
+            WireStepResp::KdnGatherChunk => Ok(Self::KdnGatherChunk(bin.to_vec())),
             WireStepResp::Ack => Ok(Self::Ack),
             WireStepResp::Err(e) => Ok(Self::Err(e)),
         }

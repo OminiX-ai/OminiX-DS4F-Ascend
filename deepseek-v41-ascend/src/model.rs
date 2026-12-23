@@ -7,7 +7,12 @@ use crate::dspark::{
     DsparkProposeBatch, DSPARK_ORI_TOPK,
 };
 use crate::engram::{EngramHasher, EngramTables, ENGRAM_OUT_DIM, ENGRAM_ROWS_PER_TOK};
+use crate::kdn_bridge::{
+    decode_staging_slab_bin, encode_staging_slab_bin, gather_ascend_hbm_chunk,
+    scatter_ascend_hbm_chunk, AscendChunkBlocks, AscendHbmIo,
+};
 use crate::kv_cache::{c2_source_slot, kv_source_slot, KvCachePool, KV_BLOCK_SIZE};
+use lmkdn::adapters::PinnedStagingSlab;
 use crate::rope::RopeTables;
 use crate::safetensors::SafeTensorsStore;
 use crate::vision::{PreprocessedImage, VisionConfig, VisionEmbeds, VisionEncoder};
@@ -355,6 +360,8 @@ pub(crate) struct SharedSync {
     step_ran_graphed: Mutex<bool>,
     /// Result mailbox for rank-0 NPU `VisionEncoder::encode` calls.
     vision_result: Mutex<Option<Result<VisionEmbeds>>>,
+    /// Result mailbox for rank-0-of-DP NPU `gather_ascend_hbm_chunk` KDN D2H exports.
+    kdn_gather_result: Mutex<Option<Result<PinnedStagingSlab>>>,
 }
 
 #[derive(Clone)]
@@ -381,6 +388,16 @@ enum WorkerCmd {
     },
     EncodeVision {
         img: Arc<PreprocessedImage>,
+    },
+    KdnGatherChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    },
+    KdnScatterChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        slab: Arc<PinnedStagingSlab>,
     },
     Shutdown,
 }
@@ -664,6 +681,7 @@ impl DeepSeekV41Engine {
             dspark_draft_results: Mutex::new(vec![None; mode.dp_size()]),
             step_ran_graphed: Mutex::new(false),
             vision_result: Mutex::new(None),
+            kdn_gather_result: Mutex::new(None),
         });
 
         let enable_vision = std::env::var("DSV41_VISION").map(|v| v != "0").unwrap_or(true)
@@ -1058,6 +1076,40 @@ impl DeepSeekV41Engine {
                     ) {
                         Ok(outs) => ClusterStepResp::DsparkPropose(outs),
                         Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::KdnGatherChunk {
+                    dp_idx,
+                    blocks,
+                    include_swa,
+                } => {
+                    let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+                    let resp = if local_dps.contains(&dp_idx) {
+                        match self.kdn_gather_chunk_local(dp_idx, blocks, include_swa) {
+                            Ok(slab) => ClusterStepResp::KdnGatherChunk(encode_staging_slab_bin(&slab)),
+                            Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                        }
+                    } else {
+                        ClusterStepResp::KdnGatherChunk(Vec::new())
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::KdnScatterChunk {
+                    dp_idx,
+                    blocks,
+                    slab_bin,
+                } => {
+                    let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+                    let resp = if local_dps.contains(&dp_idx) {
+                        match decode_staging_slab_bin(&slab_bin)
+                            .and_then(|slab| self.kdn_scatter_chunk_local(dp_idx, blocks, Arc::new(slab)))
+                        {
+                            Ok(()) => ClusterStepResp::Ack,
+                            Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                        }
+                    } else {
+                        ClusterStepResp::Ack
                     };
                     worker.send_resp(&resp)?;
                 }
@@ -1562,6 +1614,142 @@ impl DeepSeekV41Engine {
             .ok_or_else(|| anyhow::anyhow!("missing vision encoding result from rank 0"))?
     }
 
+    /// Gather one 256-token paged KV chunk from a DP replica hosted on THIS node via `aclrtMemcpy`
+    /// (executed on `tp_rank == 0` of `dp_idx`).
+    pub fn kdn_gather_chunk_local(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    ) -> Result<PinnedStagingSlab> {
+        let gen = {
+            let mut st = self.cmd.state.lock().unwrap();
+            st.0 += 1;
+            st.1 = Some(WorkerCmd::KdnGatherChunk {
+                dp_idx,
+                blocks,
+                include_swa,
+            });
+            self.cmd.cv.notify_all();
+            st.0
+        };
+        let local_n = self.mode.local_world_size();
+        {
+            let mut dg = self.cmd.done_state.lock().unwrap();
+            while dg.0 < gen || dg.1 < local_n {
+                dg = self.cmd.done_cv.wait(dg).unwrap();
+            }
+            for r in dg.2.iter_mut() {
+                if let Some(res) = r.take() {
+                    res?;
+                }
+            }
+        }
+        self.sync
+            .kdn_gather_result
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing KDN HBM gather result for dp_idx={dp_idx} on node {}",
+                    self.cluster.node_rank
+                )
+            })?
+    }
+
+    /// Scatter one decoded 256-token KDN chunk into ALL TP ranks of a DP replica hosted on THIS node
+    /// via `aclrtMemcpy` H2D.
+    pub fn kdn_scatter_chunk_local(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        slab: Arc<PinnedStagingSlab>,
+    ) -> Result<()> {
+        let gen = {
+            let mut st = self.cmd.state.lock().unwrap();
+            st.0 += 1;
+            st.1 = Some(WorkerCmd::KdnScatterChunk {
+                dp_idx,
+                blocks,
+                slab,
+            });
+            self.cmd.cv.notify_all();
+            st.0
+        };
+        let local_n = self.mode.local_world_size();
+        {
+            let mut dg = self.cmd.done_state.lock().unwrap();
+            while dg.0 < gen || dg.1 < local_n {
+                dg = self.cmd.done_cv.wait(dg).unwrap();
+            }
+            for r in dg.2.iter_mut() {
+                if let Some(res) = r.take() {
+                    res?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gather one 256-token paged KV chunk from ANY DP replica across the cluster (local NPU HBM
+    /// on Node 0 or remote worker node via cluster control plane).
+    pub fn kdn_gather_chunk(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    ) -> Result<PinnedStagingSlab> {
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        if local_dps.contains(&dp_idx) {
+            return self.kdn_gather_chunk_local(dp_idx, blocks, include_swa);
+        }
+        let master_mtx = self
+            .cluster_master
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("dp_idx={dp_idx} not hosted locally and no ClusterMaster"))?;
+        let mut master = master_mtx.lock().unwrap();
+        master.broadcast_cmd(&ClusterStepCmd::KdnGatherChunk {
+            dp_idx,
+            blocks,
+            include_swa,
+        })?;
+        let resps = master.collect_resps()?;
+        for (_rank, resp) in resps {
+            if let ClusterStepResp::KdnGatherChunk(bin) = resp {
+                if !bin.is_empty() {
+                    return decode_staging_slab_bin(&bin);
+                }
+            }
+        }
+        bail!("no worker node returned KDN HBM gather payload for dp_idx={dp_idx}")
+    }
+
+    /// Scatter one decoded 256-token KDN chunk into ALL TP ranks of ANY DP replica across the cluster.
+    pub fn kdn_scatter_chunk(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        slab: &PinnedStagingSlab,
+    ) -> Result<()> {
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        if local_dps.contains(&dp_idx) {
+            return self.kdn_scatter_chunk_local(dp_idx, blocks, Arc::new(slab.clone()));
+        }
+        let master_mtx = self
+            .cluster_master
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("dp_idx={dp_idx} not hosted locally and no ClusterMaster"))?;
+        let mut master = master_mtx.lock().unwrap();
+        master.broadcast_cmd(&ClusterStepCmd::KdnScatterChunk {
+            dp_idx,
+            blocks,
+            slab_bin: encode_staging_slab_bin(slab),
+        })?;
+        let _ = master.collect_resps()?;
+        Ok(())
+    }
+
     /// Pre-warm CANN kernels and pre-capture 40-layer decode `AclGraph`s for standard batch buckets
     /// using permanently reserved null block 0 (never touches real KV blocks!).
     /// Eliminates cold multi-second JIT stalls on the first live requests.
@@ -1602,6 +1790,29 @@ impl DeepSeekV41Engine {
             t0.elapsed().as_secs_f64()
         );
         Ok(())
+    }
+}
+
+impl AscendHbmIo for DeepSeekV41Engine {
+    fn gather_blocks(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+        dst: &mut PinnedStagingSlab,
+    ) -> Result<()> {
+        let gathered = self.kdn_gather_chunk(dp_idx, blocks, include_swa)?;
+        *dst = gathered;
+        Ok(())
+    }
+
+    fn scatter_blocks(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        src: &PinnedStagingSlab,
+    ) -> Result<()> {
+        self.kdn_scatter_chunk(dp_idx, blocks, src)
     }
 }
 
@@ -2150,6 +2361,7 @@ fn worker_loop(
     let mut graph_mgr = DecodeGraphManager::new(ctx.workspace_gen);
     let mut dspark_mgr = DsparkGraphManager::new();
     let mut last_graph_buf_key: Option<(usize, usize)> = None;
+    let mut kdn_pinned: Option<PinnedBuf<u8>> = None;
     let mut last_gen = 0u64;
     loop {
         enum WorkItem {
@@ -2161,6 +2373,16 @@ fn worker_loop(
             },
             Dspark(Vec<Option<Arc<DsparkProposeBatch>>>, usize, usize, bool),
             EncodeVision(Arc<PreprocessedImage>),
+            KdnGather {
+                dp_idx: usize,
+                blocks: AscendChunkBlocks,
+                include_swa: bool,
+            },
+            KdnScatter {
+                dp_idx: usize,
+                blocks: AscendChunkBlocks,
+                slab: Arc<PinnedStagingSlab>,
+            },
             Shutdown,
         }
         let work = {
@@ -2188,6 +2410,24 @@ fn worker_loop(
                     force_graph_capture,
                 }) => WorkItem::Dspark(dp_reqs.clone(), *b_cap, *k_draft, *force_graph_capture),
                 Some(WorkerCmd::EncodeVision { img }) => WorkItem::EncodeVision(Arc::clone(img)),
+                Some(WorkerCmd::KdnGatherChunk {
+                    dp_idx,
+                    blocks,
+                    include_swa,
+                }) => WorkItem::KdnGather {
+                    dp_idx: *dp_idx,
+                    blocks: *blocks,
+                    include_swa: *include_swa,
+                },
+                Some(WorkerCmd::KdnScatterChunk {
+                    dp_idx,
+                    blocks,
+                    slab,
+                }) => WorkItem::KdnScatter {
+                    dp_idx: *dp_idx,
+                    blocks: *blocks,
+                    slab: Arc::clone(slab),
+                },
                 Some(WorkerCmd::Shutdown) | None => WorkItem::Shutdown,
             }
         };
@@ -2203,6 +2443,37 @@ fn worker_loop(
                     *sync.vision_result.lock().unwrap() = Some(enc_res);
                 }
                 Ok(())
+            }
+            WorkItem::KdnGather {
+                dp_idx,
+                blocks,
+                include_swa,
+            } => {
+                if dp_rank == dp_idx && mode.tp_rank_of(global_rank) == 0 {
+                    let mut slab = PinnedStagingSlab::default();
+                    let r = gather_ascend_hbm_chunk(
+                        ctx,
+                        kv,
+                        &mut kdn_pinned,
+                        blocks,
+                        include_swa,
+                        &mut slab,
+                    )
+                    .map(|()| slab);
+                    *sync.kdn_gather_result.lock().unwrap() = Some(r);
+                }
+                Ok(())
+            }
+            WorkItem::KdnScatter {
+                dp_idx,
+                blocks,
+                slab,
+            } => {
+                if dp_rank == dp_idx {
+                    scatter_ascend_hbm_chunk(ctx, kv, &mut kdn_pinned, blocks, &slab)
+                } else {
+                    Ok(())
+                }
             }
             WorkItem::Step {
                 dp_batches,

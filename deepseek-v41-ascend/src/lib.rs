@@ -4,6 +4,7 @@ pub mod cluster;
 pub mod config;
 pub mod dspark;
 pub mod engram;
+pub mod kdn_bridge;
 pub mod kv_cache;
 pub mod model;
 pub mod rope;
